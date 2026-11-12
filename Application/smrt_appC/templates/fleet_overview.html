@@ -67,6 +67,14 @@
                 The ones below can't sync until their missing details are filled in.
               {% endif %}
             </div>
+            {% if sync.excluded %}
+            <div class="fleet-sync-excluded" id="fleet-sync-excluded">
+              <i class="fa fa-eye-slash" aria-hidden="true"></i>
+              {{ sync.excluded }} Dashboard vehicle{{ '' if sync.excluded == 1 else 's' }} you removed from this page
+              {{ 'is' if sync.excluded == 1 else 'are' }} being skipped.
+              <button type="button" class="fleet-restore-link" id="fleet-restore-btn" onclick="restoreRemovedFleet()">Restore removed vehicles</button>
+            </div>
+            {% endif %}
             {% if sync.pending %}
             <div class="fleet-sync-chips">
               {% for vtype, cfg in vehicle_config.items() %}
@@ -106,6 +114,7 @@
             <table class="employees-table fleet-table">
               <thead>
                 <tr>
+                  <th class="fleet-select-cell"></th>
                   <th>Plate Number</th>
                   {% if cfg.has_route_type %}<th>Route</th>{% endif %}
                   <th>Latest Updated</th>
@@ -113,7 +122,12 @@
               </thead>
               <tbody>
                 {% for v in groups[vtype] %}
-                <tr class="fleet-row" data-vehicle-type="{{ vtype }}" data-plate="{{ v.plate_text|e }}" onclick="openFleetDetail('{{ vtype }}', '{{ v.plate_text|e }}')">
+                <tr class="fleet-row" data-vehicle-type="{{ vtype }}" data-plate="{{ v.plate_text|e }}" data-snapshots="{{ v.snapshot_count }}"
+                    onclick="onFleetRowClick(this)" oncontextmenu="showFleetContextMenu(event, this)">
+                  <td class="fleet-select-cell" onclick="event.stopPropagation()">
+                    <input type="checkbox" class="fleet-select-checkbox" aria-label="Select {{ v.plate_text|e }}"
+                           onchange="toggleFleetRowSelection(this.closest('tr'), this.checked)">
+                  </td>
                   <td class="emp-name">{{ v.plate_text }}</td>
                   {% if cfg.has_route_type %}
                   <td>
@@ -138,11 +152,23 @@
       </div>
 
       <div class="fleet-danger-zone">
+        <button class="cancel-selection-link" id="fleet-cancel-selection-btn" style="display:none;" onclick="disableFleetSelectionMode()">
+          <i class="fa fa-times" aria-hidden="true"></i> Cancel Selection
+        </button>
+        <button class="btn-danger-outline" id="fleet-delete-selected-btn" style="display:none;" onclick="openDeleteFleetSelectedWarning()">
+          <i class="fa fa-trash" aria-hidden="true"></i> Delete Selected (<span id="fleet-selected-count">0</span>)
+        </button>
         <button class="btn-danger-outline" id="clear-fleet-history-btn" onclick="openClearFleetWarning()">
           <i class="fa fa-trash" aria-hidden="true"></i> Clear Fleet History
         </button>
       </div>
     </div>
+  </div>
+
+  <div class="card-context-menu" id="fleet-context-menu">
+    <button onclick="enableFleetSelectionMode(fleetContextTargetRow)">
+      <i class="fa fa-check-square-o" aria-hidden="true"></i> To Delete
+    </button>
   </div>
 
   <!-- =============== VEHICLE DETAIL MODAL =============== -->
@@ -201,6 +227,25 @@
     </div>
   </div>
 
+  <!-- =============== DELETE SELECTED VEHICLES =============== -->
+  <div class="modal-overlay" id="fleet-delete-selected-overlay">
+    <div class="modal-sheet danger-sheet">
+      <div class="modal-header danger-header">
+        <h3><i class="fa fa-trash" aria-hidden="true"></i> Delete Selected Vehicles</h3>
+        <button class="modal-close" onclick="closeDeleteFleetSelectedWarning()">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="danger-text" id="fleet-delete-selected-text"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="closeDeleteFleetSelectedWarning()">Cancel</button>
+        <button class="btn btn-danger" id="fleet-delete-selected-confirm-btn" onclick="confirmDeleteFleetSelected()">
+          <i class="fa fa-trash" aria-hidden="true"></i> Delete
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- =============== CLEAR FLEET HISTORY =============== -->
   <div class="modal-overlay" id="clear-fleet-warning-overlay">
     <div class="modal-sheet danger-sheet">
@@ -212,8 +257,8 @@
         <p class="danger-text">
           This permanently deletes <strong>every snapshot</strong> for every vehicle —
           the three tables above and all the trend charts will be empty again. It does not
-          touch the live Dashboard data. Note that vehicles still on the Dashboard with a plate
-          number and odometer reading will be synced back in the next time this page loads.
+          touch the live Dashboard data, and the vehicles stay cleared: only new Dashboard
+          inspections added from now on will appear here.
         </p>
         <div class="field">
           <label for="clear-fleet-password-input"><i class="fa fa-lock" aria-hidden="true"></i> Confirm Your Password</label>
@@ -305,8 +350,25 @@
         enter: () => { if (typeof closeFleetDetail === 'function') closeFleetDetail(); }
       },
       {
+        title: "Delete Specific Vehicles",
+        text: "Right-click any row and choose <strong>To Delete</strong> — checkboxes appear so you can tick several plates (clicking a row also ticks it), then tap <strong>Delete Selected</strong>. This removes each plate's <strong>whole history</strong> from this page. The Dashboard is untouched, and the automatic sync won't bring them back.",
+        target: () => document.querySelector('.card-context-menu.open'),
+        placement: 'right',
+        enter: () => {
+          const row = document.querySelector('.fleet-row');
+          if (row && typeof showFleetContextMenu === 'function') {
+            const rect = row.getBoundingClientRect();
+            showFleetContextMenu(
+              { preventDefault: () => {}, stopPropagation: () => {}, clientX: rect.left + 60, clientY: rect.top + 20 },
+              row
+            );
+          }
+        },
+        exit: () => { if (typeof hideFleetContextMenu === 'function') hideFleetContextMenu(); }
+      },
+      {
         title: "Clear Fleet History — Use with Care",
-        text: "This only erases the history kept <em>here</em> — it never touches the live Dashboard data (and vehicles that are still on the Dashboard will sync back in next time you open this page). Still permanent, so you'll need your password to confirm.",
+        text: "This erases <em>all</em> the history kept here — it never touches the live Dashboard data. The vehicles stay cleared (only new Dashboard inspections appear afterwards), and it's permanent, so you'll need your password to confirm.",
         target: () => document.getElementById('clear-fleet-history-btn'),
         placement: 'top'
       },

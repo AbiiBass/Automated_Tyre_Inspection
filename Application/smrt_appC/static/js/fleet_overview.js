@@ -255,6 +255,155 @@ function renderFleetWearChart(data, labels, tyreCodes) {
   });
 }
 
+/* ---------------------------- Right-click menu + selection mode ----------------------------
+   Same flow as the Dashboard: right-click a row -> "To Delete" reveals the
+   checkboxes (and pre-ticks that row) -> tick more -> Delete Selected.
+   One row = one plate, so deleting a row removes that plate's whole history. */
+let fleetContextTargetRow = null;
+const selectedFleetRows = new Map();     // key -> { type, plate, snapshots }
+
+function fleetRowKey(row) {
+  return row.dataset.vehicleType + '|' + row.dataset.plate.toUpperCase();
+}
+
+function fleetInSelectionMode() {
+  const page = document.querySelector('.staff-page');
+  return !!page && page.classList.contains('selection-mode');
+}
+
+function showFleetContextMenu(evt, row) {
+  evt.preventDefault();
+  evt.stopPropagation();
+  fleetContextTargetRow = row;
+  const menu = document.getElementById('fleet-context-menu');
+  // Keep the menu on-screen even if the right-click happens near an edge.
+  menu.style.left = Math.min(evt.clientX, window.innerWidth - 180) + 'px';
+  menu.style.top = Math.min(evt.clientY, window.innerHeight - 60) + 'px';
+  menu.classList.add('open');
+}
+
+function hideFleetContextMenu() {
+  const menu = document.getElementById('fleet-context-menu');
+  if (menu) menu.classList.remove('open');
+  fleetContextTargetRow = null;
+}
+
+document.addEventListener('click', hideFleetContextMenu);
+document.addEventListener('scroll', hideFleetContextMenu, true);
+
+function enableFleetSelectionMode(row) {
+  hideFleetContextMenu();
+  document.querySelector('.staff-page').classList.add('selection-mode');
+  document.getElementById('fleet-cancel-selection-btn').style.display = 'inline-flex';
+
+  // "To Delete" on a specific row pre-selects it, saving an extra click.
+  if (row) {
+    const checkbox = row.querySelector('.fleet-select-checkbox');
+    if (checkbox) {
+      checkbox.checked = true;
+      toggleFleetRowSelection(row, true);
+    }
+  }
+}
+
+function disableFleetSelectionMode() {
+  document.querySelector('.staff-page').classList.remove('selection-mode');
+  document.getElementById('fleet-cancel-selection-btn').style.display = 'none';
+  document.getElementById('fleet-delete-selected-btn').style.display = 'none';
+  document.getElementById('fleet-selected-count').textContent = '0';
+  selectedFleetRows.clear();
+  document.querySelectorAll('.fleet-select-checkbox').forEach(cb => { cb.checked = false; });
+  document.querySelectorAll('.fleet-row.selected').forEach(r => r.classList.remove('selected'));
+}
+
+function toggleFleetRowSelection(row, checked) {
+  const key = fleetRowKey(row);
+  if (checked) {
+    selectedFleetRows.set(key, {
+      type: row.dataset.vehicleType,
+      plate: row.dataset.plate,
+      snapshots: parseInt(row.dataset.snapshots, 10) || 0,
+    });
+  } else {
+    selectedFleetRows.delete(key);
+  }
+  row.classList.toggle('selected', checked);
+  document.getElementById('fleet-selected-count').textContent = selectedFleetRows.size;
+  document.getElementById('fleet-delete-selected-btn').style.display =
+    selectedFleetRows.size > 0 ? 'inline-flex' : 'none';
+}
+
+// In selection mode a row click ticks/unticks it; otherwise it opens the detail.
+function onFleetRowClick(row) {
+  if (fleetInSelectionMode()) {
+    const checkbox = row.querySelector('.fleet-select-checkbox');
+    checkbox.checked = !checkbox.checked;
+    toggleFleetRowSelection(row, checkbox.checked);
+    return;
+  }
+  openFleetDetail(row.dataset.vehicleType, row.dataset.plate);
+}
+
+/* ---------------------------- Delete selected vehicles ---------------------------- */
+function openDeleteFleetSelectedWarning() {
+  if (selectedFleetRows.size === 0) return;
+  const plates = selectedFleetRows.size;
+  let snapshots = 0;
+  selectedFleetRows.forEach(v => { snapshots += v.snapshots; });
+  document.getElementById('fleet-delete-selected-text').innerHTML =
+    `Delete the <strong>${plates}</strong> selected vehicle${plates === 1 ? '' : 's'} and all ` +
+    `<strong>${snapshots}</strong> of ${plates === 1 ? 'its' : 'their'} history snapshot${snapshots === 1 ? '' : 's'} ` +
+    `from Fleet Overview? The Dashboard is not affected. This cannot be undone.`;
+  document.getElementById('fleet-delete-selected-overlay').classList.add('open');
+}
+
+function closeDeleteFleetSelectedWarning() {
+  document.getElementById('fleet-delete-selected-overlay').classList.remove('open');
+}
+
+async function confirmDeleteFleetSelected() {
+  const btn = document.getElementById('fleet-delete-selected-confirm-btn');
+  const originalHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fa fa-spinner fa-spin" aria-hidden="true"></i> Deleting...';
+
+  try {
+    const res = await fetch('/staff/fleet_overview/delete_selected', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: Array.from(selectedFleetRows.values()).map(v => ({ type: v.type, plate: v.plate })),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not delete the selected vehicles.');
+
+    showToast(`${data.deleted} vehicle${data.deleted === 1 ? '' : 's'} deleted.`);
+    closeDeleteFleetSelectedWarning();
+    setTimeout(() => window.location.reload(), 400);
+  } catch (err) {
+    showToast(err.message, true);
+    btn.disabled = false;
+    btn.innerHTML = originalHtml;
+  }
+}
+
+/* ---------------------------- Restore removed vehicles ---------------------------- */
+async function restoreRemovedFleet() {
+  const btn = document.getElementById('fleet-restore-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/staff/fleet_overview/restore', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not restore the removed vehicles.');
+    showToast('Removed vehicles restored.');
+    setTimeout(() => window.location.reload(), 400);
+  } catch (err) {
+    showToast(err.message, true);
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ---------------------------- Clear Fleet History ---------------------------- */
 function openClearFleetWarning() {
   document.getElementById('clear-fleet-password-input').value = '';

@@ -775,3 +775,23 @@ The downloaded Excel workbook is unchanged (still odometer + tread charts).
   still equals "what's exported/deleted".
 - **Feeder / Trunk are now mutually exclusive:** clicking one deselects the other;
   clicking the active one turns both off.
+
+
+## Fleet Overview: delete specific vehicles
+
+- **Same flow as the Dashboard.** Right-click a row in any of the three tables and choose
+  **To Delete**. Checkboxes appear and that row is pre-ticked; tick more (clicking a row
+  also ticks it), then **Delete Selected (n)**. **Cancel Selection** backs out.
+- **One row = one plate**, so deleting a row removes that plate's *entire* history (every
+  snapshot). The confirmation shows how many vehicles and snapshots will go. The
+  Dashboard itself is never touched. Route: `POST /staff/fleet_overview/delete_selected`.
+- **Removals stick.** Because Fleet Overview re-syncs from the Dashboard on every load, a
+  deleted snapshot would otherwise reappear immediately. Removals are recorded in the new
+  `fleet_history_excluded` table (type + plate + snapshot date) and the sync skips them.
+  A *new* inspection of the same plate has a new date, so it syncs normally.
+- **Clear Fleet History now stays cleared** (it records exclusions too, instead of being
+  re-filled by the next page load).
+- **Undo:** when any Dashboard vehicles are being skipped, the sync card shows
+  "N Dashboard vehicles you removed from this page are being skipped -
+  **Restore removed vehicles**" (`POST /staff/fleet_overview/restore`), which clears the
+  exclusions and re-syncs.

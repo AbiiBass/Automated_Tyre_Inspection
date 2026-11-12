@@ -1,10 +1,7 @@
 import os
 import re
-import csv
-import sys
 import json
 import uuid
-import base64
 import threading
 import zipfile
 from datetime import datetime, timedelta
@@ -14,74 +11,39 @@ from flask import (
     Flask, render_template, request, redirect, url_for,
     session, jsonify, send_file, flash
 )
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.chart import LineChart, Reference
 from io import BytesIO
 
-# ---------------------------------------------------------------------------
-# The plate/odometer photos are stored as base64 strings inside CSV cells,
-# which can comfortably exceed Python's default per-field read limit
-# (131072 bytes). Raise it generously so large images don't blow up with
-# "_csv.Error: field larger than field limit" when the file is re-read.
-# ---------------------------------------------------------------------------
-_max_int = sys.maxsize
-while True:
-    try:
-        csv.field_size_limit(_max_int)
-        break
-    except OverflowError:
-        _max_int = int(_max_int / 10)
+import psycopg
+
+# Lakebase Postgres + Neon Object Storage (see db.py). Vehicles, users and
+# fleet history live in Postgres; plate/odometer photos live in the bucket.
+import db
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CSV_PATH = os.path.join(BASE_DIR, "data", "vehicles.csv")
-USERS_CSV_PATH = os.path.join(BASE_DIR, "data", "users.csv")
-CSV_FIELDS = [
-    "id", "vehicle_type", "plate_image", "plate_text",
-    "odometer_image", "odometer_text", "tyres_json",
-    "route_type", "added_by", "added_by_username", "last_edited",
-    # NEW: raw ESP32 readings. {"FL": [r1, r2, r3, r4, r5, avg], ...} - only
-    # present for tyres measured with the ESP32 board. Manually typed tyres
-    # have NO entry here (they keep just the single value in tyres_json).
-    "tyre_readings_json",
-]
-USERS_CSV_FIELDS = ["username", "password", "role", "name"]
 
 app = Flask(__name__)
 app.secret_key = "smrt-fleet-inspection-secret-key-change-in-production"
+# app.secret_key = os.environ.get("SECRET_KEY", "smrt-fleet-inspection-secret-key-change-in-production")
+
+db.init()
 
 # ---------------------------------------------------------------------------
-# User accounts live in data/users.csv. In production, replace plain-text
-# passwords with hashes (e.g. werkzeug.security).
+# User accounts live in the Postgres `users` table. In production, replace
+# plain-text passwords with hashes (e.g. werkzeug.security).
 # ---------------------------------------------------------------------------
 def read_all_users():
-    """Read every row of data/users.csv as a list of dicts, in file order."""
-    with open(USERS_CSV_PATH, "r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        return list(reader)
+    """Every user account as a list of dicts, oldest first."""
+    return db.list_users()
 
 
-def write_all_users(rows):
-    with open(USERS_CSV_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=USERS_CSV_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-
-
-def load_users():
-    """Read data/users.csv fresh on every call so edits to the file take
-    effect without restarting the server. Returns {username: {...}}."""
-    users = {}
-    for row in read_all_users():
-        users[row["username"]] = {
-            "password": row["password"],
-            "role": row["role"],
-            "name": row["name"],
-        }
-    return users
+def check_password(username, password):
+    user = db.get_user(username)
+    return bool(user) and user["password"] == password
 
 
 
@@ -128,34 +90,33 @@ VEHICLE_CONFIG = {
 
 
 # ---------------------------------------------------------------------------
-# CSV helpers
+# Vehicle helpers
 # ---------------------------------------------------------------------------
-def ensure_csv():
-    if not os.path.exists(CSV_PATH):
-        with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-            writer.writeheader()
+IMAGE_KINDS = ("plate", "odometer")
+
+
+def _with_image_urls(row):
+    """Rows hold object keys; pages and the technician JS expect
+    plate_image / odometer_image to be something an <img> can load. Point
+    them at /vehicle_image, versioned by key so a new photo is never
+    served from a stale browser cache."""
+    if row is None:
+        return None
+    row = dict(row)
+    for kind in IMAGE_KINDS:
+        key = row.get(f"{kind}_image_key") or ""
+        row[f"{kind}_image"] = (
+            f"/vehicle_image/{row['id']}/{kind}?v={key.rsplit('/', 1)[-1]}" if key else ""
+        )
+    return row
 
 
 def read_all():
-    ensure_csv()
-    with open(CSV_PATH, "r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-    # Older CSVs were written before tyre_readings_json existed.
-    for r in rows:
-        r.setdefault("tyre_readings_json", "")
-        if r["tyre_readings_json"] is None:
-            r["tyre_readings_json"] = ""
-    return rows
+    return [_with_image_urls(r) for r in db.list_vehicles()]
 
 
-def write_all(rows):
-    with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+def get_vehicle(vid):
+    return _with_image_urls(db.get_vehicle(vid))
 
 
 def find_row(rows, vid):
@@ -166,64 +127,30 @@ def find_row(rows, vid):
 
 
 # ---------------------------------------------------------------------------
-# Fleet Overview: historical snapshots built from uploaded spreadsheets
+# Fleet Overview: historical snapshots synced from the dashboard
 # ---------------------------------------------------------------------------
-# The live dashboard only ever holds *current* state (one row per vehicle,
-# overwritten on every edit) — there's no history to chart from it. Fleet
-# Overview instead accumulates one row per (plate, snapshot date) every
-# time staff upload a spreadsheet export, so the same plate can show up
-# many times over many uploads, each capturing what its readings were on
-# that date. That history is what makes the trend charts possible.
-FLEET_HISTORY_CSV_PATH = os.path.join(BASE_DIR, "data", "fleet_history.csv")
-FLEET_HISTORY_FIELDS = [
-    "vehicle_type", "route_type", "plate_text", "odometer_text",
-    "tyres_json", "entered_by", "snapshot_date",
-    "uploaded_by", "uploaded_at", "source_filename",
-]
-
-VEHICLE_LABEL_TO_KEY = {cfg["label"].strip().lower(): key for key, cfg in VEHICLE_CONFIG.items()}
-ROUTE_LABEL_TO_KEY = {"feeder": "feeder", "trunk": "trunk"}
-
-
-def ensure_fleet_history_csv():
-    if not os.path.exists(FLEET_HISTORY_CSV_PATH):
-        with open(FLEET_HISTORY_CSV_PATH, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=FLEET_HISTORY_FIELDS)
-            writer.writeheader()
+# The live dashboard only ever holds *current* state (one row per inspection,
+# overwritten on every edit). Fleet Overview keeps a history table
+# (fleet_history) and fills it automatically from the dashboard: every
+# dashboard vehicle that has BOTH a plate number and an odometer reading
+# becomes one snapshot (dated by the inspection's last_edited time). Vehicles
+# missing either value can't be synced yet - they're counted as "pending" and
+# shown on the Fleet Overview page until staff fill them in on the dashboard.
+#
+# Snapshots are never deleted by the dashboard: clearing or deleting
+# dashboard rows leaves the history intact, which is what keeps long-term
+# trends possible. Only "Clear Fleet History" removes them.
+DASHBOARD_SYNC_SOURCE = "dashboard sync"
 
 
 def read_fleet_history():
-    ensure_fleet_history_csv()
-    with open(FLEET_HISTORY_CSV_PATH, "r", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    return db.list_fleet_history()
 
 
-def write_fleet_history(rows):
-    with open(FLEET_HISTORY_CSV_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=FLEET_HISTORY_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-
-
-def _normalize_snapshot_date(value):
-    """Accepts either the plain 'YYYY-MM-DD HH:MM:SS' string our own
-    exports use, or a datetime object (what openpyxl hands back if Excel
-    re-saved the cell as a real Date). Returns the normalized string, or
-    None if it can't be understood at all."""
-    if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M:%S")
-    if not value:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y"):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            continue
-    return None
+def _is_incomplete(row):
+    """True when a dashboard vehicle is missing its plate or odometer text."""
+    return (not (row.get("plate_text") or "").strip()
+            or not (row.get("odometer_text") or "").strip())
 
 
 def _extract_numeric(text):
@@ -240,94 +167,98 @@ def _extract_numeric(text):
         return None
 
 
-def parse_fleet_workbook(wb, source_filename, uploaded_by):
-    """Reads every worksheet in an uploaded workbook and returns a list of
-    fleet_history row dicts. Understands exactly the column layout
-    _build_inspection_workbook() produces (both the single-sheet and the
-    per-type split .xlsx files), so any spreadsheet downloaded from this
-    app's own Download Spreadsheet button can be re-uploaded here."""
-    new_rows = []
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def _snapshot_from_vehicle(v, synced_at):
+    """The fleet_history row a complete dashboard vehicle maps to."""
+    return {
+        "vehicle_type": v["vehicle_type"],
+        "route_type": v.get("route_type") or "",
+        "plate_text": (v.get("plate_text") or "").strip(),
+        "odometer_text": (v.get("odometer_text") or "").strip(),
+        "tyres_json": json.dumps(json.loads(v.get("tyres_json") or "{}")),
+        "entered_by": v.get("added_by") or "",
+        "snapshot_date": v.get("last_edited") or "",
+        "uploaded_by": DASHBOARD_SYNC_SOURCE,
+        "uploaded_at": synced_at,
+        "source_filename": DASHBOARD_SYNC_SOURCE,
+        "vehicle_id": v["id"],
+    }
 
-    for ws in wb.worksheets:
-        rows_iter = ws.iter_rows(values_only=True)
-        try:
-            header = next(rows_iter)
-        except StopIteration:
+
+def _snapshot_differs(old, new):
+    for f in ("vehicle_type", "route_type", "plate_text", "odometer_text",
+              "entered_by", "snapshot_date"):
+        if (old.get(f) or "") != (new.get(f) or ""):
+            return True
+    try:
+        return json.loads(old.get("tyres_json") or "{}") != json.loads(new.get("tyres_json") or "{}")
+    except ValueError:
+        return True
+
+
+def sync_fleet_from_dashboard():
+    """Brings fleet_history up to date with the dashboard and reports what
+    still can't be synced.
+
+    Returns a dict:
+      synced        - dashboard vehicles that are complete (now in history)
+      pending       - dashboard vehicles missing plate and/or odometer
+      pending_by_type  - {vehicle_type: count}
+      missing_plate / missing_odometer - how many are missing each value
+      added / updated  - what this call changed
+    Cheap to call on every page load: it only writes when something differs.
+    """
+    vehicles = db.list_vehicles()
+    synced_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    existing = {r["vehicle_id"]: r for r in read_fleet_history() if r.get("vehicle_id")}
+
+    to_insert, to_update, seen_keys = [], [], set()
+    pending_by_type = {vtype: 0 for vtype in VEHICLE_CONFIG}
+    pending = missing_plate = missing_odometer = synced = 0
+
+    for v in vehicles:
+        has_plate = bool((v.get("plate_text") or "").strip())
+        has_odo = bool((v.get("odometer_text") or "").strip())
+        if not (has_plate and has_odo):
+            pending += 1
+            if v["vehicle_type"] in pending_by_type:
+                pending_by_type[v["vehicle_type"]] += 1
+            if not has_plate:
+                missing_plate += 1
+            if not has_odo:
+                missing_odometer += 1
             continue
-        if not header:
-            continue
 
-        header = [str(h).strip() if h is not None else "" for h in header]
-        col_index = {name: i for i, name in enumerate(header)}
+        if v["vehicle_type"] not in VEHICLE_CONFIG or not _parse_last_edited(v.get("last_edited", "")):
+            continue    # no usable date -> can't place it on a timeline
 
-        tyre_cols = {}
-        for i, name in enumerate(header):
-            m = re.match(r"^Tyre (.+) \(mm\)$", name)
-            if m:
-                tyre_cols[m.group(1)] = i
-
-        vtype_idx = col_index.get("Vehicle Type")
-        route_idx = col_index.get("Route Type")
-        plate_idx = col_index.get("Plate Number")
-        odo_idx = col_index.get("Odometer Reading (km)")
-        entered_idx = col_index.get("Entered By")
-        date_idx = col_index.get("Last Edited")
-
-        if plate_idx is None or date_idx is None or vtype_idx is None:
-            continue  # doesn't look like one of our exports — skip this sheet
-
-        for row in rows_iter:
-            if row is None or all(c is None for c in row):
+        synced += 1
+        snap = _snapshot_from_vehicle(v, synced_at)
+        old = existing.get(v["id"])
+        if old is None:
+            # Two dashboard rows can share (type, plate, timestamp); the
+            # history keeps one snapshot per such key.
+            key = (snap["vehicle_type"], snap["plate_text"].upper(), snap["snapshot_date"])
+            if key in seen_keys:
                 continue
+            seen_keys.add(key)
+            to_insert.append(snap)
+        elif _snapshot_differs(old, snap):
+            to_update.append(snap)
 
-            plate_text = str(row[plate_idx]).strip() if plate_idx < len(row) and row[plate_idx] else ""
-            if not plate_text:
-                continue
+    added = updated = 0
+    if to_insert or to_update:
+        added, updated, _conflicts = db.sync_fleet_history(to_insert, to_update)
 
-            vtype_label = str(row[vtype_idx]).strip().lower() if vtype_idx < len(row) and row[vtype_idx] else ""
-            vehicle_type = VEHICLE_LABEL_TO_KEY.get(vtype_label)
-            if not vehicle_type:
-                continue
-
-            snapshot_date = _normalize_snapshot_date(row[date_idx] if date_idx < len(row) else None)
-            if not snapshot_date:
-                continue
-
-            route_type = ""
-            if route_idx is not None and route_idx < len(row) and row[route_idx]:
-                route_type = ROUTE_LABEL_TO_KEY.get(str(row[route_idx]).strip().lower(), "")
-
-            odometer_text = ""
-            if odo_idx is not None and odo_idx < len(row) and row[odo_idx] is not None:
-                odometer_text = str(row[odo_idx]).strip()
-
-            entered_by = ""
-            if entered_idx is not None and entered_idx < len(row) and row[entered_idx]:
-                entered_by = str(row[entered_idx]).strip()
-
-            tyres = {}
-            for code, idx in tyre_cols.items():
-                if idx < len(row) and row[idx] not in (None, ""):
-                    try:
-                        tyres[code] = float(row[idx])
-                    except (TypeError, ValueError):
-                        continue
-
-            new_rows.append({
-                "vehicle_type": vehicle_type,
-                "route_type": route_type,
-                "plate_text": plate_text,
-                "odometer_text": odometer_text,
-                "tyres_json": json.dumps(tyres),
-                "entered_by": entered_by,
-                "snapshot_date": snapshot_date,
-                "uploaded_by": uploaded_by,
-                "uploaded_at": now_str,
-                "source_filename": source_filename,
-            })
-
-    return new_rows
+    return {
+        "synced": synced,
+        "pending": pending,
+        "pending_by_type": pending_by_type,
+        "missing_plate": missing_plate,
+        "missing_odometer": missing_odometer,
+        "added": added,
+        "updated": updated,
+    }
 
 
 def build_fleet_overview_groups():
@@ -504,7 +435,7 @@ def build_fleet_history_workbook():
             plates.setdefault(key, []).append(r)
 
         if not plates:
-            empty_cell = ws.cell(row=3, column=1, value="No history uploaded yet for this vehicle type.")
+            empty_cell = ws.cell(row=3, column=1, value="No history yet for this vehicle type.")
             empty_cell.font = Font(italic=True, color="5B5348")
             continue
 
@@ -517,16 +448,13 @@ def build_fleet_history_workbook():
     return wb
 
 
-fleet_history_lock = threading.Lock()
-
-
 # ---------------------------------------------------------------------------
 # Concurrency
 # ---------------------------------------------------------------------------
-# csv_lock guards every read-modify-write cycle against the CSV file, since
-# the "Convert All Plates" batch job (below) runs on a background thread
-# that reads/writes rows independently of whatever request thread a staff
-# member's own edit might be on at the same moment.
+# Vehicle, user and fleet-history writes are single-row Postgres statements,
+# so they no longer need an application-level lock: the "Convert All
+# Plates" batch job (below) updates only the one column it fills in, and
+# can't clobber a staff member's concurrent edit to the same row.
 #
 # ocr_inference_lock serializes every call into license_plate.py's shared,
 # already-loaded OCR model — one prediction at a time, whether it was
@@ -534,17 +462,12 @@ fleet_history_lock = threading.Lock()
 # pipeline object isn't documented as safe for concurrent predict() calls,
 # so this is a deliberate correctness choice, not just a performance knob:
 # see the "Convert All Plates" section in README.md for the full reasoning.
-csv_lock = threading.Lock()
 ocr_inference_lock = threading.Lock()
 
 # In-memory batch-job tracking for "Convert All Plates". This only works
 # within a single running process — see the README note on deployment.
 ocr_jobs = {}
 ocr_jobs_lock = threading.Lock()
-
-# Guards every read-modify-write cycle against data/users.csv (employee
-# management + self-service profile edits below).
-users_lock = threading.Lock()
 
 
 def _parse_last_edited(value):
@@ -627,8 +550,7 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        users = load_users()
-        user = users.get(username)
+        user = db.get_user(username)
         if user and user["password"] == password:
             session["username"] = username
             session["role"] = user["role"]
@@ -663,30 +585,32 @@ def technician_home():
         vehicles=rows,
         vehicle_config=VEHICLE_CONFIG,
         display_name=session.get("display_name"),
-        selected_device=session.get("esp_device", ""),
+        devices=ESP_DEVICES,
+        device_labels=ESP_DEVICE_LABELS,
+        selected_device=session.get("device") or "",
     )
 
 
-ESP_DEVICE_IDS = {"ESP_001", "ESP_002", "ESP_003"}
-
-
-@app.route("/technician/esp/device", methods=["POST"])
+@app.route("/technician/device", methods=["POST"])
 @login_required(role="technician")
-def technician_esp_device():
+def technician_set_device():
+    """Remember which ESP32 this technician is using (chosen once on the home page)."""
     data = request.get_json(silent=True) or {}
-    device_id = data.get("device_id", "")
-    if device_id not in ESP_DEVICE_IDS and device_id != "":
-        return jsonify({"error": "Invalid device."}), 400
+    device = str(data.get("device", "")).strip().upper()
+    if device and device not in ESP_DEVICE_IDS:
+        return jsonify({"error": "Unknown device."}), 400
+    if device:
+        session["device"] = device
+    else:
+        session.pop("device", None)
     with esp_lock:
-        _esp_prune()
-        if device_id and any(
-            username != session["username"] and slot.get("device_id") == device_id
-            for username, slot in esp_slots.items()
-        ):
-            return jsonify({"error": "This device is currently being used by another technician."}), 409
-        esp_slots.pop(session["username"], None)
-    session["esp_device"] = device_id
-    return jsonify({"success": True, "device_id": device_id})
+        slot = esp_slots.get(session["username"])
+        if slot:
+            if device:
+                slot["device"] = device     # change takes effect for a box that is already listening
+            else:
+                del esp_slots[session["username"]]
+    return jsonify({"success": True, "device": device, "label": ESP_DEVICE_LABELS.get(device, "")})
 
 
 @app.route("/technician/config")
@@ -747,15 +671,14 @@ def technician_save():
     if not has_route_type or route_type not in ("feeder", "trunk"):
         route_type = "" if not has_route_type else "feeder"
 
-    rows = read_all()
     vid = data.get("id")
 
     row = {
         "id": vid if vid else str(uuid.uuid4()),
         "vehicle_type": vehicle_type,
-        "plate_image": data.get("plate_image", ""),
+        "plate_image_key": "",
         "plate_text": data.get("plate_text", ""),
-        "odometer_image": data.get("odometer_image", ""),
+        "odometer_image_key": "",
         "odometer_text": data.get("odometer_text", ""),
         "tyres_json": json.dumps(tyres),
         "tyre_readings_json": json.dumps(
@@ -767,40 +690,67 @@ def technician_save():
         "last_edited": now,
     }
 
-    with csv_lock:
-        rows = read_all()
-        if vid:
-            existing = find_row(rows, vid)
-            if existing is None:
-                return jsonify({"error": "Record not found"}), 404
-            # A technician may only edit inspections they logged themselves.
-            if existing.get("added_by_username") != my_username:
-                return jsonify({"error": "You can only edit inspections you added yourself."}), 403
-            # preserve staff-entered text if technician edit didn't touch images
-            if not row["plate_image"]:
-                row["plate_image"] = existing["plate_image"]
-            if not row["odometer_image"]:
-                row["odometer_image"] = existing["odometer_image"]
-            if not data.get("plate_text_touched"):
-                row["plate_text"] = existing.get("plate_text", "")
-            if not data.get("odometer_text_touched"):
-                row["odometer_text"] = existing.get("odometer_text", "")
-            # keep the name of the technician who originally logged this vehicle
-            row["added_by"] = existing.get("added_by") or row["added_by"]
-            row["added_by_username"] = existing.get("added_by_username") or row["added_by_username"]
-            rows = [r if r["id"] != vid else row for r in rows]
-        else:
-            rows.append(row)
+    existing = None
+    if vid:
+        existing = db.get_vehicle(vid)
+        if existing is None:
+            return jsonify({"error": "Record not found"}), 404
+        # A technician may only edit inspections they logged themselves.
+        if existing.get("added_by_username") != my_username:
+            return jsonify({"error": "You can only edit inspections you added yourself."}), 403
+        # preserve staff-entered text if technician edit didn't touch images
+        if not data.get("plate_text_touched"):
+            row["plate_text"] = existing.get("plate_text", "")
+        if not data.get("odometer_text_touched"):
+            row["odometer_text"] = existing.get("odometer_text", "")
+        # keep the name of the technician who originally logged this vehicle
+        row["added_by"] = existing.get("added_by") or row["added_by"]
+        row["added_by_username"] = existing.get("added_by_username") or row["added_by_username"]
 
-        write_all(rows)
+    # A freshly taken photo arrives as a base64 data URL and goes to the
+    # bucket. Anything else (empty, or the /vehicle_image URL the edit form
+    # was loaded with) means "keep the photo that's already stored".
+    replaced_keys = []
+    for kind in IMAGE_KINDS:
+        incoming = data.get(f"{kind}_image") or ""
+        old_key = (existing or {}).get(f"{kind}_image_key", "")
+        if db.is_data_url(incoming):
+            try:
+                row[f"{kind}_image_key"] = db.put_image(row["id"], kind, incoming)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+            if old_key:
+                replaced_keys.append(old_key)
+        else:
+            row[f"{kind}_image_key"] = old_key
+
+    db.upsert_vehicle(row)
+    db.delete_images(replaced_keys)
     return jsonify({"success": True, "id": row["id"]})
+
+
+@app.route("/vehicle_image/<vid>/<kind>")
+def vehicle_image(vid, kind):
+    """Streams a plate/odometer photo from the private bucket. Staff can
+    see every photo; a technician only the ones on their own inspections."""
+    if "username" not in session:
+        return jsonify({"error": "Not signed in."}), 401
+    if kind not in IMAGE_KINDS:
+        return jsonify({"error": "Not found"}), 404
+    row = db.get_vehicle(vid)
+    if not row or not row.get(f"{kind}_image_key"):
+        return jsonify({"error": "Not found"}), 404
+    if session.get("role") != "staff" and row.get("added_by_username") != session.get("username"):
+        return jsonify({"error": "Not allowed."}), 403
+    body, content_type = db.get_image(row[f"{kind}_image_key"])
+    # The URL carries the object key (?v=...), so it's safe to cache.
+    return send_file(BytesIO(body), mimetype=content_type, max_age=86400)
 
 
 @app.route("/technician/vehicle/<vid>")
 @login_required(role="technician")
 def technician_get_vehicle(vid):
-    rows = read_all()
-    row = find_row(rows, vid)
+    row = get_vehicle(vid)
     if not row:
         return jsonify({"error": "Not found"}), 404
     if row.get("added_by_username") != session.get("username"):
@@ -814,17 +764,13 @@ def technician_get_vehicle(vid):
 @app.route("/technician/delete/<vid>", methods=["POST"])
 @login_required(role="technician")
 def technician_delete(vid):
-    with csv_lock:
-        rows = read_all()
-        existing = find_row(rows, vid)
-        if not existing:
-            return jsonify({"error": "Not found"}), 404
-        if existing.get("added_by_username") != session.get("username"):
-            return jsonify({"error": "You can only delete inspections you added yourself."}), 403
-        new_rows = [r for r in rows if r["id"] != vid]
-        if len(new_rows) == len(rows):
-            return jsonify({"error": "Not found"}), 404
-        write_all(new_rows)
+    existing = db.get_vehicle(vid)
+    if not existing:
+        return jsonify({"error": "Not found"}), 404
+    if existing.get("added_by_username") != session.get("username"):
+        return jsonify({"error": "You can only delete inspections you added yourself."}), 403
+    if db.delete_vehicles([vid]) == 0:
+        return jsonify({"error": "Not found"}), 404
     return jsonify({"success": True})
 
 
@@ -852,8 +798,18 @@ ESP_API_KEY = os.environ.get("ESP_API_KEY", "local-test-key")
 ESP_IDLE_TIMEOUT_SECONDS = 120
 ESP_MAX_TREAD_MM = 30.0            # same ceiling as the number input
 
+# The physical gauges. A technician picks one on the home page; each ESP32
+# sends its own DEVICE_ID with every measurement ("device_id" in the JSON).
+ESP_DEVICES = [
+    {"id": "ESP_001", "label": "Device 1"},
+    {"id": "ESP_002", "label": "Device 2"},
+    {"id": "ESP_003", "label": "Device 3"},
+]
+ESP_DEVICE_IDS = {d["id"] for d in ESP_DEVICES}
+ESP_DEVICE_LABELS = {d["id"]: d["label"] for d in ESP_DEVICES}
+
 esp_lock = threading.Lock()
-esp_slots = {}   # username -> {token, tyre, armed_at, last_seen, result, seq, received_at}
+esp_slots = {}   # username -> {token, tyre, device, armed_at, last_seen, result, seq, received_at}
 
 
 def _esp_prune(now=None):
@@ -912,6 +868,18 @@ def parse_esp_message(text):
     return values
 
 
+def _esp_device_id():
+    """Which gauge sent this message? JSON field, form field, header or query string."""
+    dev = None
+    body = request.get_json(silent=True)
+    if isinstance(body, dict):
+        dev = body.get("device_id") or body.get("device")
+    if not dev and request.form:
+        dev = request.form.get("device_id") or request.form.get("device")
+    dev = dev or request.headers.get("X-Device-ID") or request.args.get("device_id")
+    return str(dev).strip().upper() if dev else None
+
+
 def _esp_key_ok():
     supplied = (
         request.headers.get("X-API-Key")
@@ -937,28 +905,34 @@ def esp_measurement():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
+    device = _esp_device_id()
+    if device and device not in ESP_DEVICE_IDS:
+        return jsonify({"error": f"Unknown device_id '{device}'."}), 400
+
     now = datetime.now().timestamp()
     with esp_lock:
         _esp_prune(now)
-        # Only the technician paired with the sending board can receive it.
         # Every armed box is still listening, even ones that already hold a
         # value - a new message simply replaces it (seq goes up by one).
-        payload = request.get_json(silent=True)
-        device_id = payload.get("device_id") if isinstance(payload, dict) else None
-        if device_id not in ESP_DEVICE_IDS:
-            return jsonify({"error": "A valid device_id (ESP_001, ESP_002, ESP_003) is required."}), 400
-        waiting = [(user, slot) for user, slot in esp_slots.items()
-                   if slot.get("device_id") == device_id]
+        # Only technicians who selected THIS device receive its messages.
+        # (A sender that includes no device_id at all is treated as "any device".)
+        if device:
+            waiting = [(u, s) for u, s in esp_slots.items() if s.get("device") == device]
+        else:
+            waiting = list(esp_slots.items())
         if not waiting:
+            who = ESP_DEVICE_LABELS.get(device, "any device")
             return jsonify({
-                "error": "No technician is listening on this device. Select the device on the homepage and tap a tyre field."
+                "error": f"No technician is listening for {who}. "
+                         "Select it on the home page, tap a tyre field in the app, then send again."
             }), 409
+        # Most recently tapped field wins.
         user, slot = max(waiting, key=lambda us: us[1]["armed_at"])
         slot["result"] = values
         slot["seq"] += 1
         slot["received_at"] = now
         tyre = slot["tyre"]
-    return jsonify({"success": True, "tyre": tyre, "average": values[5]})
+    return jsonify({"success": True, "tyre": tyre, "average": values[5], "device": device})
 
 
 @app.route("/technician/esp/arm", methods=["POST"])
@@ -968,22 +942,19 @@ def technician_esp_arm():
     tyre = str(data.get("tyre", ""))[:8]
     if not re.fullmatch(r"[A-Za-z0-9]+", tyre or ""):
         return jsonify({"error": "Invalid tyre."}), 400
-    device_id = session.get("esp_device")
-    if device_id not in ESP_DEVICE_IDS:
-        return jsonify({"error": "Select a device on the technician homepage first."}), 409
+    device = session.get("device")
+    if device not in ESP_DEVICE_IDS:
+        return jsonify({"error": "Select your device on the home page first.", "code": "no_device"}), 409
     token = str(uuid.uuid4())
     now = datetime.now().timestamp()
     with esp_lock:
         _esp_prune(now)
-        if any(username != session["username"] and slot.get("device_id") == device_id
-               for username, slot in esp_slots.items()):
-            return jsonify({"error": "Device is currently in use by another technician."}), 409
         esp_slots[session["username"]] = {
-            "device_id": device_id,
-            "token": token, "tyre": tyre, "armed_at": now, "last_seen": now,
+            "token": token, "tyre": tyre, "device": device, "armed_at": now, "last_seen": now,
             "result": None, "seq": 0, "received_at": None,
         }
-    return jsonify({"token": token, "timeout": ESP_IDLE_TIMEOUT_SECONDS})
+    return jsonify({"token": token, "timeout": ESP_IDLE_TIMEOUT_SECONDS,
+                    "device": device, "label": ESP_DEVICE_LABELS[device]})
 
 
 @app.route("/technician/esp/poll")
@@ -1036,6 +1007,7 @@ def staff_home():
         counts[key] = len([r for r in date_filtered_rows if r["vehicle_type"] == key])
     counts["feeder"] = len([r for r in date_filtered_rows if r.get("route_type") == "feeder"])
     counts["trunk"] = len([r for r in date_filtered_rows if r.get("route_type") == "trunk"])
+    counts["incomplete"] = len([r for r in date_filtered_rows if _is_incomplete(r)])
 
     # Type/route filtering and sorting now happen client-side (JS) so the
     # person can combine multiple filters instantly without a page reload.
@@ -1058,6 +1030,7 @@ def staff_home():
         range_end=range_end,
         counts=counts,
         total_all_time=len(all_rows),
+        start_incomplete=request.args.get("incomplete", "") == "1",
         display_name=session.get("display_name"),
         active_tab="dashboard",
     )
@@ -1067,23 +1040,23 @@ def staff_home():
 @login_required(role="staff")
 def staff_update_text(vid):
     data = request.get_json(force=True)
-    with csv_lock:
-        rows = read_all()
-        row = find_row(rows, vid)
-        if not row:
-            return jsonify({"error": "Not found"}), 404
-        if "plate_text" in data:
-            row["plate_text"] = data["plate_text"]
-        if "odometer_text" in data:
-            row["odometer_text"] = data["odometer_text"]
-        if "route_type" in data:
-            has_route_type = VEHICLE_CONFIG.get(row["vehicle_type"], {}).get("has_route_type", False)
-            if not has_route_type:
-                return jsonify({"error": "This vehicle type doesn't have a route type."}), 400
-            if data["route_type"] not in ("feeder", "trunk"):
-                return jsonify({"error": "Route type must be 'feeder' or 'trunk'."}), 400
-            row["route_type"] = data["route_type"]
-        write_all(rows)
+    row = db.get_vehicle(vid)
+    if not row:
+        return jsonify({"error": "Not found"}), 404
+    changes = {}
+    if "plate_text" in data:
+        changes["plate_text"] = data["plate_text"]
+    if "odometer_text" in data:
+        changes["odometer_text"] = data["odometer_text"]
+    if "route_type" in data:
+        has_route_type = VEHICLE_CONFIG.get(row["vehicle_type"], {}).get("has_route_type", False)
+        if not has_route_type:
+            return jsonify({"error": "This vehicle type doesn't have a route type."}), 400
+        if data["route_type"] not in ("feeder", "trunk"):
+            return jsonify({"error": "Route type must be 'feeder' or 'trunk'."}), 400
+        changes["route_type"] = data["route_type"]
+    if not db.update_vehicle_fields(vid, changes):
+        return jsonify({"error": "Not found"}), 404
     return jsonify({"success": True})
 
 
@@ -1091,7 +1064,7 @@ OCR_TASKS = {
     "plate": {
         "module_name": "license_plate",
         "predict_func_name": "predict_license_plate",
-        "image_field": "plate_image",
+        "image_field": "plate_image_key",
         "text_field": "plate_text",
         "label": "plate number",
         "photo_label": "plate photo",
@@ -1099,7 +1072,7 @@ OCR_TASKS = {
     "odometer": {
         "module_name": "odometer",
         "predict_func_name": "predict_odometer_reading",
-        "image_field": "odometer_image",
+        "image_field": "odometer_image_key",
         "text_field": "odometer_text",
         "label": "odometer reading",
         "photo_label": "odometer photo",
@@ -1165,13 +1138,12 @@ def staff_ocr_odometer(vid):
 
 def _ocr_single(vid, task):
     cfg = OCR_TASKS[task]
-    rows = read_all()
-    row = find_row(rows, vid)
+    row = db.get_vehicle(vid)
     if not row:
         return jsonify({"error": "Vehicle not found"}), 404
 
-    image_b64 = row.get(cfg["image_field"], "")
-    if not image_b64:
+    image_key = row.get(cfg["image_field"], "")
+    if not image_key:
         return jsonify({"error": f"There's no {cfg['photo_label']} saved for this vehicle."}), 400
 
     ocr_module, err = _load_ocr_module(task)
@@ -1179,7 +1151,7 @@ def _ocr_single(vid, task):
         return jsonify({"error": err}), 503
 
     try:
-        result_text = _run_ocr_predict(task, ocr_module, image_b64)
+        result_text = _run_ocr_predict(task, ocr_module, db.get_image_data_url(image_key))
     except Exception as exc:
         return jsonify({"error": f"AI couldn't read this {cfg['photo_label']}: {exc}"}), 500
 
@@ -1209,40 +1181,31 @@ def _run_ocr_batch_job(job_id, vehicle_ids, task):
 
     for vid in vehicle_ids:
         entry = {"id": vid}
-        image_b64 = None
+        image_key = None
 
-        with csv_lock:
-            rows = read_all()
-            row = find_row(rows, vid)
-            if not row:
-                entry["error"] = "This vehicle no longer exists."
-            elif not row.get(cfg["image_field"]):
-                entry["error"] = f"No {cfg['photo_label']} saved."
-            else:
-                image_b64 = row[cfg["image_field"]]
+        row = db.get_vehicle(vid)
+        if not row:
+            entry["error"] = "This vehicle no longer exists."
+        elif not row.get(cfg["image_field"]):
+            entry["error"] = f"No {cfg['photo_label']} saved."
+        else:
+            image_key = row[cfg["image_field"]]
 
-        # The slow part (actual OCR) happens OUTSIDE csv_lock so normal
-        # staff edits elsewhere in the app aren't blocked while it runs —
-        # it's only ever serialized against other OCR calls, via
-        # ocr_inference_lock inside _run_ocr_predict().
-        if image_b64 is not None:
+        # OCR is only ever serialized against other OCR calls, via
+        # ocr_inference_lock inside _run_ocr_predict(), so normal staff
+        # edits elsewhere in the app aren't blocked while it runs.
+        if image_key is not None:
             try:
-                result_text = _run_ocr_predict(task, ocr_module, image_b64)
+                result_text = _run_ocr_predict(task, ocr_module, db.get_image_data_url(image_key))
             except Exception as exc:
                 entry["error"] = str(exc)
             else:
                 if not result_text:
                     entry["error"] = f"AI couldn't make out a reading on this {cfg['photo_label']}."
+                elif not db.update_vehicle_fields(vid, {cfg["text_field"]: result_text}):
+                    entry["error"] = "This vehicle was deleted before the result could be saved."
                 else:
-                    with csv_lock:
-                        rows = read_all()
-                        row = find_row(rows, vid)
-                        if row is None:
-                            entry["error"] = "This vehicle was deleted before the result could be saved."
-                        else:
-                            row[cfg["text_field"]] = result_text
-                            write_all(rows)
-                            entry["value"] = result_text
+                    entry["value"] = result_text
 
         with ocr_jobs_lock:
             job = ocr_jobs.get(job_id)
@@ -1347,8 +1310,7 @@ def staff_ocr_all_status(job_id):
 
 def _rows_missing_text(rows):
     """IDs of rows missing plate or odometer text — the shared download guard."""
-    return [r["id"] for r in rows if not r.get("plate_text", "").strip()
-            or not r.get("odometer_text", "").strip()]
+    return [r["id"] for r in rows if _is_incomplete(r)]
 
 
 def _sort_rows(rows, sort_param):
@@ -1412,7 +1374,8 @@ def _build_inspection_workbook(rows, sheet_title="Vehicle Inspections"):
     return wb
 
 
-def apply_staff_filters(rows, date_filter, start, end, selected_types, selected_routes):
+def apply_staff_filters(rows, date_filter, start, end, selected_types, selected_routes,
+                        incomplete_only=False):
     """The same date -> route -> type filtering pipeline the dashboard,
     download, and Clear All Data all share, so 'what's currently shown'
     means the same thing everywhere."""
@@ -1421,6 +1384,8 @@ def apply_staff_filters(rows, date_filter, start, end, selected_types, selected_
         rows = [r for r in rows if r.get("route_type") in selected_routes]
     if selected_types:
         rows = [r for r in rows if r["vehicle_type"] in selected_types]
+    if incomplete_only:
+        rows = [r for r in rows if _is_incomplete(r)]
     return rows
 
 
@@ -1434,6 +1399,7 @@ def staff_download():
     routes_param = request.args.get("routes", "").strip()
     sort_param = request.args.get("sort", "last_edited")
     split = request.args.get("split", "") == "1"
+    incomplete_only = request.args.get("incomplete", "") == "1"
 
     selected_types = set(t for t in types_param.split(",") if t)
     selected_routes = set(r for r in routes_param.split(",") if r)
@@ -1442,6 +1408,8 @@ def staff_download():
     rows = filter_by_date(rows, date_filter, range_start, range_end)
     if selected_routes:
         rows = [r for r in rows if r.get("route_type") in selected_routes]
+    if incomplete_only:
+        rows = [r for r in rows if _is_incomplete(r)]
 
     # --- Split mode: no vehicle-type filter is active, so hand back one
     # workbook per vehicle type (car / bus / double decker) instead of one
@@ -1526,24 +1494,20 @@ def staff_clear_all():
     range_end = data.get("end", "")
     types_param = (data.get("types") or "").strip()
     routes_param = (data.get("routes") or "").strip()
+    incomplete_only = bool(data.get("incomplete"))
 
     selected_types = set(t for t in types_param.split(",") if t)
     selected_routes = set(r for r in routes_param.split(",") if r)
 
-    users = load_users()
-    current_user = users.get(session.get("username"))
-    if not current_user or current_user["password"] != password:
+    if not check_password(session.get("username"), password):
         return jsonify({"error": "Incorrect password. Please try again."}), 401
 
-    with csv_lock:
-        rows = read_all()
-        to_delete_ids = set(
-            r["id"] for r in
-            apply_staff_filters(rows, date_filter, range_start, range_end, selected_types, selected_routes)
-        )
-        remaining = [r for r in rows if r["id"] not in to_delete_ids]
-        deleted_count = len(rows) - len(remaining)
-        write_all(remaining)
+    to_delete_ids = [
+        r["id"] for r in
+        apply_staff_filters(db.list_vehicles(), date_filter, range_start, range_end,
+                            selected_types, selected_routes, incomplete_only)
+    ]
+    deleted_count = db.delete_vehicles(to_delete_ids)
 
     return jsonify({"success": True, "deleted": deleted_count})
 
@@ -1559,112 +1523,83 @@ def staff_delete_selected():
     if not isinstance(ids, list) or not ids:
         return jsonify({"error": "No vehicles were selected."}), 400
 
-    with csv_lock:
-        rows = read_all()
-        id_set = set(ids)
-        remaining = [r for r in rows if r["id"] not in id_set]
-        deleted_count = len(rows) - len(remaining)
-        if deleted_count == 0:
-            return jsonify({"error": "None of the selected vehicles could be found."}), 404
-        write_all(remaining)
+    deleted_count = db.delete_vehicles(set(str(i) for i in ids))
+    if deleted_count == 0:
+        return jsonify({"error": "None of the selected vehicles could be found."}), 404
 
     return jsonify({"success": True, "deleted": deleted_count})
 
 
 # ---------------------------------------------------------------------------
-# Routes: Fleet Overview (staff-only) — historical trends from uploaded
-# spreadsheets, since the live dashboard only tracks current state.
+# Routes: Fleet Overview (staff-only) — historical trends, synced from the
+# dashboard, since the live dashboard only tracks current state.
 # ---------------------------------------------------------------------------
-ALLOWED_UPLOAD_EXTENSIONS = (".xlsx", ".zip")
 
 
 @app.route("/staff/fleet_overview")
 @login_required(role="staff")
 def staff_fleet_overview():
+    sync = sync_fleet_from_dashboard()
     groups = build_fleet_overview_groups()
     return render_template(
         "fleet_overview.html",
         vehicle_config=VEHICLE_CONFIG,
         groups=groups,
+        sync=sync,
         display_name=session.get("display_name"),
         active_tab="fleet_overview",
     )
 
 
-@app.route("/staff/fleet_overview/upload", methods=["POST"])
-@login_required(role="staff")
-def staff_fleet_overview_upload():
-    files = request.files.getlist("files")
-    if not files:
-        return jsonify({"error": "Please choose at least one file to upload."}), 400
+def compute_wear_rates(points):
+    """Tyre wear rate (mm of tread lost per km driven) for one vehicle.
 
-    uploaded_by = session.get("display_name", session.get("username", ""))
-    all_new_rows = []
-    file_summaries = []
+    `points` is the vehicle's snapshots, oldest first, each with
+    `odometer_value` (float|None) and `tyres` ({code: depth_mm}).
 
-    for f in files:
-        filename = f.filename or "upload"
-        ext = os.path.splitext(filename)[1].lower()
-        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
-            file_summaries.append({"filename": filename, "error": "Only .xlsx or .zip files are supported."})
-            continue
+    For every tyre, each snapshot is compared with that tyre's previous
+    valid snapshot:   wear = (previous depth - depth) / (odometer - previous odometer)
 
-        try:
-            raw = f.read()
-            workbooks = []
-            if ext == ".zip":
-                with zipfile.ZipFile(BytesIO(raw)) as zf:
-                    for name in zf.namelist():
-                        if name.lower().endswith(".xlsx"):
-                            workbooks.append((name, load_workbook(BytesIO(zf.read(name)), data_only=True)))
-            else:
-                workbooks.append((filename, load_workbook(BytesIO(raw), data_only=True)))
+    The rate is attached to the LATER snapshot, so the first snapshot never
+    has one. An interval is skipped (None) when it can't give a meaningful
+    rate: the odometer didn't advance, or the tread got DEEPER (tyre replaced
+    or a mis-keyed reading) - in the replaced case the new depth simply
+    becomes the baseline for the next interval.
 
-            if not workbooks:
-                file_summaries.append({"filename": filename, "error": "No .xlsx sheets found inside."})
-                continue
-
-            file_added = 0
-            for inner_name, wb in workbooks:
-                rows = parse_fleet_workbook(wb, inner_name, uploaded_by)
-                all_new_rows.extend(rows)
-                file_added += len(rows)
-
-            file_summaries.append({"filename": filename, "rows_found": file_added})
-        except Exception as exc:
-            file_summaries.append({"filename": filename, "error": f"Couldn't read this file: {exc}"})
-
-    if not all_new_rows:
-        return jsonify({
-            "error": "No usable rows were found in the uploaded file(s). Make sure they're "
-                     "spreadsheets exported from this app's Download Spreadsheet button.",
-            "files": file_summaries,
-        }), 400
-
-    with fleet_history_lock:
-        existing = read_fleet_history()
-        existing_keys = set(
-            (r["vehicle_type"], (r["plate_text"] or "").strip().upper(), r["snapshot_date"])
-            for r in existing
-        )
-        added = 0
-        skipped_duplicates = 0
-        for row in all_new_rows:
-            key = (row["vehicle_type"], row["plate_text"].strip().upper(), row["snapshot_date"])
-            if key in existing_keys:
-                skipped_duplicates += 1
-                continue
-            existing_keys.add(key)
-            existing.append(row)
-            added += 1
-        write_fleet_history(existing)
-
-    return jsonify({
-        "success": True,
-        "added": added,
-        "skipped_duplicates": skipped_duplicates,
-        "files": file_summaries,
-    })
+    Returns (per_point, summary):
+      per_point[i] = {code: mm_per_km | None}
+      summary      = {code: overall mm_per_km | None}   (total tread lost /
+                     total km over that tyre's valid intervals)
+    """
+    last = {}                                   # code -> (odometer, depth)
+    totals = {}                                 # code -> [mm lost, km]
+    per_point = []
+    for p in points:
+        odo = p.get("odometer_value")
+        rates = {}
+        for code, raw in (p.get("tyres") or {}).items():
+            try:
+                depth = float(raw)
+            except (TypeError, ValueError):
+                depth = None
+            rate = None
+            if odo is not None and depth is not None:
+                prev = last.get(code)
+                if prev is None:
+                    last[code] = (odo, depth)
+                elif odo > prev[0]:
+                    drop = prev[1] - depth
+                    if drop >= 0:
+                        rate = drop / (odo - prev[0])
+                        t = totals.setdefault(code, [0.0, 0.0])
+                        t[0] += drop
+                        t[1] += odo - prev[0]
+                    last[code] = (odo, depth)   # baseline moves on (also after a replacement)
+                # odometer didn't advance: ignore this reading, keep old baseline
+            rates[code] = rate
+        per_point.append(rates)
+    summary = {code: (t[0] / t[1] if t[1] > 0 else None) for code, t in totals.items()}
+    return per_point, summary
 
 
 @app.route("/staff/fleet_overview/vehicle")
@@ -1675,6 +1610,7 @@ def staff_fleet_overview_vehicle():
     if vehicle_type not in VEHICLE_CONFIG or not plate:
         return jsonify({"error": "Vehicle not found."}), 404
 
+    sync_fleet_from_dashboard()
     history = [
         r for r in read_fleet_history()
         if r.get("vehicle_type") == vehicle_type and (r.get("plate_text") or "").strip().upper() == plate.upper()
@@ -1696,9 +1632,14 @@ def staff_fleet_overview_vehicle():
             "entered_by": r.get("entered_by", ""),
         })
 
+    wear_per_point, wear_summary = compute_wear_rates(points)
+    for pt, wear in zip(points, wear_per_point):
+        pt["wear"] = wear
+
     return jsonify({
         "vehicle_type": vehicle_type,
         "vehicle_label": VEHICLE_CONFIG[vehicle_type]["label"],
+        "wear_summary": wear_summary,
         "plate": latest.get("plate_text", plate),
         "route_type": latest.get("route_type", ""),
         "latest": {
@@ -1717,13 +1658,10 @@ def staff_fleet_overview_clear():
     data = request.get_json(force=True)
     password = data.get("password", "")
 
-    users = load_users()
-    current_user = users.get(session.get("username"))
-    if not current_user or current_user["password"] != password:
+    if not check_password(session.get("username"), password):
         return jsonify({"error": "Incorrect password. Please try again."}), 401
 
-    with fleet_history_lock:
-        write_fleet_history([])
+    db.clear_fleet_history()
 
     return jsonify({"success": True})
 
@@ -1731,9 +1669,11 @@ def staff_fleet_overview_clear():
 @app.route("/staff/fleet_overview/download")
 @login_required(role="staff")
 def staff_fleet_overview_download():
+    sync_fleet_from_dashboard()
     history = read_fleet_history()
     if not history:
-        return jsonify({"error": "There's no fleet history to download yet. Upload some spreadsheets first."}), 400
+        return jsonify({"error": "There's no fleet history to download yet. Vehicles appear here once "
+                                 "their plate number and odometer reading are filled in on the Dashboard."}), 400
 
     wb = build_fleet_history_workbook()
     buf = BytesIO()
@@ -1787,19 +1727,12 @@ def staff_employees_add():
     if role not in VALID_ROLES:
         return jsonify({"error": "Please choose whether they're a Technician or SMRT Staff."}), 400
 
-    with users_lock:
-        users = read_all_users()
-        if any(u["username"].lower() == username.lower() for u in users):
-            return jsonify({"error": f'The username "{username}" is already taken.'}), 400
-
-        new_user = {
-            "username": username,
-            "password": DEFAULT_NEW_PASSWORD,
-            "role": role,
-            "name": name,
-        }
-        users.append(new_user)
-        write_all_users(users)
+    if db.username_taken(username):
+        return jsonify({"error": f'The username "{username}" is already taken.'}), 400
+    try:
+        db.add_user(username, DEFAULT_NEW_PASSWORD, role, name)
+    except psycopg.errors.UniqueViolation:
+        return jsonify({"error": f'The username "{username}" is already taken.'}), 400
 
     return jsonify({"success": True, "employee": {"username": username, "name": name, "role": role}})
 
@@ -1822,20 +1755,16 @@ def staff_employees_edit(username):
     if new_role not in VALID_ROLES:
         return jsonify({"error": "Please choose whether they're a Technician or SMRT Staff."}), 400
 
-    with users_lock:
-        users = read_all_users()
-        target = next((u for u in users if u["username"] == username), None)
-        if not target:
-            return jsonify({"error": "Employee not found."}), 404
-
-        if new_username.lower() != username.lower():
-            if any(u["username"].lower() == new_username.lower() for u in users if u is not target):
-                return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
-
-        target["name"] = new_name
-        target["username"] = new_username
-        target["role"] = new_role
-        write_all_users(users)
+    if not db.get_user(username):
+        return jsonify({"error": "Employee not found."}), 404
+    if db.username_taken(new_username, except_username=username):
+        return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
+    try:
+        found = db.update_user(username, {"name": new_name, "username": new_username, "role": new_role})
+    except psycopg.errors.UniqueViolation:
+        return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
+    if not found:
+        return jsonify({"error": "Employee not found."}), 404
 
     return jsonify({
         "success": True,
@@ -1850,18 +1779,14 @@ def staff_employees_delete(username):
     if username == session.get("username"):
         return jsonify({"error": "You can't delete your own account from here."}), 403
 
-    with users_lock:
-        users = read_all_users()
-        target = next((u for u in users if u["username"] == username), None)
-        if not target:
-            return jsonify({"error": "Employee not found."}), 404
+    target = db.get_user(username)
+    if not target:
+        return jsonify({"error": "Employee not found."}), 404
 
-        remaining_staff = [u for u in users if u["role"] == "staff" and u["username"] != username]
-        if target["role"] == "staff" and not remaining_staff:
-            return jsonify({"error": "Can't delete the last remaining SMRT Staff account."}), 400
+    if target["role"] == "staff" and db.count_staff_except(username) == 0:
+        return jsonify({"error": "Can't delete the last remaining SMRT Staff account."}), 400
 
-        users = [u for u in users if u["username"] != username]
-        write_all_users(users)
+    db.delete_user(username)
 
     return jsonify({"success": True})
 
@@ -1891,20 +1816,18 @@ def staff_profile_update():
     if not new_username:
         return jsonify({"error": "Username can't be empty."}), 400
 
-    with users_lock:
-        users = read_all_users()
-        target = next((u for u in users if u["username"] == my_username), None)
-        if not target:
-            return jsonify({"error": "Your account couldn't be found."}), 404
+    if not db.get_user(my_username):
+        return jsonify({"error": "Your account couldn't be found."}), 404
+    if db.username_taken(new_username, except_username=my_username):
+        return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
 
-        if new_username.lower() != my_username.lower():
-            if any(u["username"].lower() == new_username.lower() for u in users if u is not target):
-                return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
-
-        target["username"] = new_username
-        if new_password:
-            target["password"] = new_password
-        write_all_users(users)
+    changes = {"username": new_username}
+    if new_password:
+        changes["password"] = new_password
+    try:
+        db.update_user(my_username, changes)
+    except psycopg.errors.UniqueViolation:
+        return jsonify({"error": f'The username "{new_username}" is already taken.'}), 400
 
     # The username/password just changed underneath this session, so log
     # the person out immediately — they'll sign back in with whichever of
@@ -1914,6 +1837,4 @@ def staff_profile_update():
 
 
 if __name__ == "__main__":
-    ensure_csv()
-    ensure_fleet_history_csv()
     app.run(debug=True, host="0.0.0.0", port=5000, threaded=True)

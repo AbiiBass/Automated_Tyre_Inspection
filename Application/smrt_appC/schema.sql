@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username));
 
 -- Fleet Overview history: one row per (type, plate, snapshot date),
--- accumulated from uploaded spreadsheets.
+-- synced automatically from the dashboard (older rows came from uploads).
 CREATE TABLE IF NOT EXISTS fleet_history (
     seq              BIGSERIAL PRIMARY KEY,
     vehicle_type     TEXT NOT NULL,
@@ -59,3 +59,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS fleet_history_snapshot_key
 -- Rows from the old spreadsheet-upload era keep vehicle_id = ''.
 ALTER TABLE fleet_history ADD COLUMN IF NOT EXISTS vehicle_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS fleet_history_vehicle_id_idx ON fleet_history (vehicle_id) WHERE vehicle_id <> '';
+
+-- Snapshots staff have removed from Fleet Overview (Delete Selected / Clear
+-- Fleet History). The dashboard sync skips any dashboard vehicle whose
+-- (type, plate, date) is listed here, so a removed vehicle stays removed
+-- instead of being re-added the next time the page loads. A NEW inspection
+-- (new date) of the same plate is a different snapshot and syncs normally.
+-- "Restore removed vehicles" simply empties this table.
+CREATE TABLE IF NOT EXISTS fleet_history_excluded (
+    vehicle_type   TEXT NOT NULL,
+    plate_key      TEXT NOT NULL,   -- upper(btrim(plate_text))
+    snapshot_date  TEXT NOT NULL,
+    PRIMARY KEY (vehicle_type, plate_key, snapshot_date)
+);

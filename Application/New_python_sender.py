@@ -15,7 +15,7 @@ while host not in [1, 2]:
         SERVER_URL = "https://devotee-unsuited-moisture.ngrok-free.dev/api/esp/measurement"
         API_KEY = "local-test-key"
     elif host == 2:
-        SERVER_URL = "https://automated-tyre-inspection.onrender.com/api/esp/measurement"
+        SERVER_URL = "https://tyresync-nus-smrt.onrender.com/api/esp/measurement"
         API_KEY = "smrt-ee4002d-capstone-espboards"
     else:
         print("Invalid input. Please enter 1 or 2.")

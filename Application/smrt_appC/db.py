@@ -308,9 +308,63 @@ def sync_fleet_history(to_insert, to_update):
     return inserted, updated, conflicts
 
 
-def clear_fleet_history():
+def list_fleet_excluded():
+    """Keys of snapshots staff removed, as a set of
+    (vehicle_type, UPPER(plate), snapshot_date) tuples."""
     with _conn() as conn:
+        rows = conn.execute(
+            "SELECT vehicle_type, plate_key, snapshot_date FROM fleet_history_excluded"
+        ).fetchall()
+    return {(r["vehicle_type"], r["plate_key"], r["snapshot_date"]) for r in rows}
+
+
+def delete_fleet_plates(pairs):
+    """Deletes EVERY snapshot of each given (vehicle_type, plate) and records
+    them as excluded so the dashboard sync won't bring them back.
+    The delete and the exclusion are one statement (one transaction).
+    Returns (plates_deleted, snapshots_deleted)."""
+    wanted = {(t, (p or "").strip().upper()) for t, p in pairs if t and (p or "").strip()}
+    if not wanted:
+        return 0, 0
+    types = [t for t, _ in wanted]
+    plates = [p for _, p in wanted]
+    with _conn() as conn:
+        row = conn.execute(
+            "WITH gone AS ( "
+            "  DELETE FROM fleet_history "
+            "  WHERE (vehicle_type, upper(btrim(plate_text))) IN "
+            "        (SELECT x.t, x.p FROM unnest(%s::text[], %s::text[]) AS x(t, p)) "
+            "  RETURNING vehicle_type, upper(btrim(plate_text)) AS plate_key, snapshot_date "
+            "), ins AS ( "
+            "  INSERT INTO fleet_history_excluded (vehicle_type, plate_key, snapshot_date) "
+            "  SELECT vehicle_type, plate_key, snapshot_date FROM gone "
+            "  ON CONFLICT DO NOTHING "
+            ") "
+            "SELECT count(DISTINCT (vehicle_type, plate_key)) AS plates, count(*) AS snapshots FROM gone",
+            (types, plates),
+        ).fetchone()
+    return row["plates"], row["snapshots"]
+
+
+def clear_fleet_history():
+    """Deletes all snapshots. Every deleted snapshot is also recorded as
+    excluded, so the history stays empty after the page reloads instead of
+    being re-synced from the dashboard at once."""
+    with _conn() as conn:
+        conn.execute(
+            "INSERT INTO fleet_history_excluded (vehicle_type, plate_key, snapshot_date) "
+            "SELECT DISTINCT vehicle_type, upper(btrim(plate_text)), snapshot_date FROM fleet_history "
+            "ON CONFLICT DO NOTHING"
+        )
         conn.execute("DELETE FROM fleet_history")
+
+
+def restore_fleet_excluded():
+    """Forgets every removal, so the next sync brings the matching dashboard
+    vehicles back. Returns how many exclusions were cleared."""
+    with _conn() as conn:
+        rows = conn.execute("DELETE FROM fleet_history_excluded RETURNING 1").fetchall()
+    return len(rows)
 
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ import psycopg
 
 # Lakebase Postgres + Neon Object Storage (see db.py). Vehicles, users and
 # fleet history live in Postgres; plate/odometer photos live in the bucket.
-import db
+import Application.archives.smrt_app_3ESP_CloudDatabase_UploadFleet.db as db
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1098,10 +1098,10 @@ def _load_ocr_module(task):
     module_name = OCR_TASKS[task]["module_name"]
     try:
         if module_name == "license_plate":
-            import license_plate
+            import Application.archives.smrt_app_3ESP_CloudDatabase_UploadFleet.license_plate as license_plate
             return license_plate, None
         else:
-            import odometer
+            import Application.archives.smrt_app_3ESP_CloudDatabase_UploadFleet.odometer as odometer
             return odometer, None
     except ImportError:
         return None, (

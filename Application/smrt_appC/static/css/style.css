@@ -2191,9 +2191,38 @@ button { font-family: inherit; cursor: pointer; }
 .fleet-row { cursor: pointer; }
 .fleet-row:hover td { background: #FBF9F4; }
 
+/* Select / delete specific vehicles (mirrors the Dashboard's selection mode) */
+.fleet-select-cell { display: none; width: 44px; text-align: center; }
+.staff-page.selection-mode .fleet-select-cell { display: table-cell; }
+.fleet-select-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: var(--red); }
+.staff-page.selection-mode .fleet-row.selected td { background: #FDECEC; }
+
+.fleet-sync-excluded {
+  margin-top: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--grey-text);
+}
+.fleet-sync-excluded .fa { margin-right: 4px; }
+.fleet-restore-link {
+  background: none;
+  border: none;
+  padding: 0;
+  margin-left: 4px;
+  font: inherit;
+  font-weight: 800;
+  color: var(--red);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.fleet-restore-link:disabled { opacity: 0.5; cursor: default; }
+
 .fleet-danger-zone {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .fleet-detail-sheet { max-width: 640px; }

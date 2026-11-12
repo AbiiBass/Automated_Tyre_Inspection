@@ -139,7 +139,9 @@ def find_row(rows, vid):
 #
 # Snapshots are never deleted by the dashboard: clearing or deleting
 # dashboard rows leaves the history intact, which is what keeps long-term
-# trends possible. Only "Clear Fleet History" removes them.
+# trends possible. Only staff on this page remove them ("Delete Selected" for
+# individual plates, "Clear Fleet History" for everything). Removals are
+# remembered in fleet_history_excluded so the sync doesn't re-add them.
 DASHBOARD_SYNC_SOURCE = "dashboard sync"
 
 
@@ -204,6 +206,8 @@ def sync_fleet_from_dashboard():
       pending       - dashboard vehicles missing plate and/or odometer
       pending_by_type  - {vehicle_type: count}
       missing_plate / missing_odometer - how many are missing each value
+      excluded      - complete dashboard vehicles skipped because staff
+                      removed them from Fleet Overview
       added / updated  - what this call changed
     Cheap to call on every page load: it only writes when something differs.
     """
@@ -211,10 +215,11 @@ def sync_fleet_from_dashboard():
     synced_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     existing = {r["vehicle_id"]: r for r in read_fleet_history() if r.get("vehicle_id")}
+    excluded_keys = db.list_fleet_excluded()    # snapshots staff removed on purpose
 
     to_insert, to_update, seen_keys = [], [], set()
     pending_by_type = {vtype: 0 for vtype in VEHICLE_CONFIG}
-    pending = missing_plate = missing_odometer = synced = 0
+    pending = missing_plate = missing_odometer = synced = excluded = 0
 
     for v in vehicles:
         has_plate = bool((v.get("plate_text") or "").strip())
@@ -232,13 +237,18 @@ def sync_fleet_from_dashboard():
         if v["vehicle_type"] not in VEHICLE_CONFIG or not _parse_last_edited(v.get("last_edited", "")):
             continue    # no usable date -> can't place it on a timeline
 
-        synced += 1
         snap = _snapshot_from_vehicle(v, synced_at)
         old = existing.get(v["id"])
+        key = (snap["vehicle_type"], snap["plate_text"].upper(), snap["snapshot_date"])
+
+        if old is None and key in excluded_keys:
+            excluded += 1       # staff removed this one from Fleet Overview
+            continue
+
+        synced += 1
         if old is None:
             # Two dashboard rows can share (type, plate, timestamp); the
             # history keeps one snapshot per such key.
-            key = (snap["vehicle_type"], snap["plate_text"].upper(), snap["snapshot_date"])
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -256,6 +266,7 @@ def sync_fleet_from_dashboard():
         "pending_by_type": pending_by_type,
         "missing_plate": missing_plate,
         "missing_odometer": missing_odometer,
+        "excluded": excluded,
         "added": added,
         "updated": updated,
     }
@@ -266,18 +277,21 @@ def build_fleet_overview_groups():
     MOST RECENT snapshot — exactly what the three overview tables show."""
     history = read_fleet_history()
     latest_by_key = {}
+    snapshot_counts = {}
     for r in history:
         vtype = r.get("vehicle_type")
         plate = (r.get("plate_text") or "").strip()
         if vtype not in VEHICLE_CONFIG or not plate:
             continue
         key = (vtype, plate.upper())
+        snapshot_counts[key] = snapshot_counts.get(key, 0) + 1
         existing = latest_by_key.get(key)
         if existing is None or r.get("snapshot_date", "") > existing.get("snapshot_date", ""):
             latest_by_key[key] = r
 
     groups = {vtype: [] for vtype in VEHICLE_CONFIG}
-    for (vtype, _), row in latest_by_key.items():
+    for (vtype, plate_key), row in latest_by_key.items():
+        row["snapshot_count"] = snapshot_counts[(vtype, plate_key)]   # shown when confirming a delete
         groups[vtype].append(row)
     for vtype in groups:
         groups[vtype].sort(key=lambda r: r.get("snapshot_date", ""), reverse=True)
@@ -1650,6 +1664,46 @@ def staff_fleet_overview_vehicle():
         },
         "history": points,
     })
+
+
+@app.route("/staff/fleet_overview/delete_selected", methods=["POST"])
+@login_required(role="staff")
+def staff_fleet_overview_delete_selected():
+    """Removes the chosen plates (and ALL of their snapshots) from Fleet
+    Overview - the lighter-weight alternative to Clear Fleet History, same
+    idea as the Dashboard's Delete Selected. The Dashboard itself is not
+    touched; the removal is remembered so the sync doesn't re-add it."""
+    data = request.get_json(force=True)
+    items = data.get("items", [])
+    if not isinstance(items, list):
+        items = []
+
+    pairs = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        vtype = str(item.get("type", ""))
+        plate = str(item.get("plate", "")).strip()
+        if vtype in VEHICLE_CONFIG and plate:
+            pairs.append((vtype, plate))
+    if not pairs:
+        return jsonify({"error": "No vehicles were selected."}), 400
+
+    plates_deleted, snapshots_deleted = db.delete_fleet_plates(pairs)
+    if plates_deleted == 0:
+        return jsonify({"error": "None of the selected vehicles could be found."}), 404
+
+    return jsonify({"success": True, "deleted": plates_deleted, "snapshots": snapshots_deleted})
+
+
+@app.route("/staff/fleet_overview/restore", methods=["POST"])
+@login_required(role="staff")
+def staff_fleet_overview_restore():
+    """Undo for removals: forget what was removed so the next sync brings
+    the matching dashboard vehicles back."""
+    db.restore_fleet_excluded()
+    sync_fleet_from_dashboard()
+    return jsonify({"success": True})
 
 
 @app.route("/staff/fleet_overview/clear", methods=["POST"])
