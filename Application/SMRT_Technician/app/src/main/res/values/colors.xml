@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="smrt_red">#C8102E</color>
+    <color name="smrt_red_dark">#9C0C24</color>
+    <color name="smrt_black">#000000</color>
+    <color name="smrt_white">#FDFCFA</color>
+    <color name="ic_launcher_background">#000000</color>
+</resources>
