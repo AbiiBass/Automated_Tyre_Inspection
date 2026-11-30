@@ -46,6 +46,13 @@
           <option value="{{ d.id }}" {{ 'selected' if d.id == selected_device else '' }}>{{ d.label }}</option>
           {% endfor %}
         </select>
+
+        <!-- Gauge link light: green = running, gold = connecting, red = problem (tap to retry) -->
+        <button type="button" class="dp-link connecting" id="esp-link" onclick="retryEspLink()" disabled
+                aria-live="polite" title="">
+          <span class="dp-light" aria-hidden="true"></span>
+          <span class="dp-link-text" id="esp-link-text">Connecting…</span>
+        </button>
       </div>
 
       <h2 class="section-title">Today's Vehicle Inspections</h2>
@@ -278,6 +285,9 @@
       document.querySelectorAll('#tyre-diagram .tyre-dot').forEach(d => d.classList.remove('active'));
     }
 
+    // The hands-and-phone animation (drawn by static/js/device_demo.js, same as the Android app).
+    const DEMO_DEVICE_HTML = `<div class="demo-device-frame" data-demo="device" role="img"
+        aria-label="A hand presses the button on the ESP32 gauge, the reading travels over the internet and appears in the tyre box on the phone"></div>`;
     const DEMO_PLATE_HTML = `
       <div class="demo-camera-frame">
         <div class="demo-camera-guide"></div>
@@ -308,9 +318,10 @@
       },
       {
         title: "Choose Your Device",
-        text: "Pick the ESP32 gauge you're using from this drop-down — <strong>Device 1, 2 or 3</strong> (it's printed on your gauge). You only do this <strong>once</strong>: it stays selected for every vehicle you add, and the app remembers it next time you log in on this phone. The green dot confirms you're linked. No gauge today? Leave it empty and type the readings instead.",
+        text: "Pick the ESP32 gauge you're using from this drop-down — <strong>Device 1, 2 or 3</strong> (it's printed on your gauge). You only do this <strong>once</strong>: it stays selected for every vehicle you add, and the app remembers it next time you log in on this phone. The panel turns green once you're linked, and the light underneath shows the gauge connection is running. No gauge today? Leave it empty and type the readings instead.",
         target: () => document.getElementById('device-panel'),
-        placement: 'bottom'
+        placement: 'bottom',
+        demoHtml: DEMO_DEVICE_HTML
       },
       {
         title: "Add a New Vehicle",
@@ -423,6 +434,7 @@
   <script src="{{ url_for('static', filename='js/timeformat.js') }}"></script>
   <script src="{{ url_for('static', filename='js/usermenu.js') }}"></script>
   <script src="{{ url_for('static', filename='js/tutorial.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/device_demo.js') }}"></script>
   <script src="{{ url_for('static', filename='js/technician.js') }}"></script>
 </body>
 </html>

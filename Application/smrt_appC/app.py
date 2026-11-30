@@ -24,6 +24,9 @@ import psycopg
 # fleet history live in Postgres; plate/odometer photos live in the bucket.
 import db
 
+# MQTT link to the ESP32 gauges (same protocol as the SMRT Technician Android app).
+import esp_mqtt
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app = Flask(__name__)
@@ -589,6 +592,7 @@ def logout():
 @app.route("/technician")
 @login_required(role="technician")
 def technician_home():
+    esp_link.ensure_started()      # open the gauge link as soon as a technician is on the page
     rows = read_all()
     rows = filter_by_date(rows, "today")
     my_username = session.get("username")
@@ -789,23 +793,31 @@ def technician_delete(vid):
 
 
 # ---------------------------------------------------------------------------
-# ESP32 tyre-gauge integration
+# ESP32 tyre-gauge integration (MQTT)
 # ---------------------------------------------------------------------------
 # Flow:
 #   1. A technician taps a tyre field  ->  the page calls /technician/esp/arm
 #      and starts polling /technician/esp/poll ("listening" state).
-#   2. The ESP32 POSTs "r1;r2;r3;r4;r5;avg" to /api/esp/measurement.
-#   3. The server hands that message to the technician whose field was armed
-#      most recently; the page shows only the average (6th value) but sends
-#      all six back on save (stored in tyre_readings_json).
+#   2. The ESP32 PUBLISHES "r1;r2;r3;r4;r5;avg" to the MQTT topic
+#      <prefix>/<DEVICE_ID>/measurement. This server holds the MQTT
+#      connection (esp_mqtt.py, subscribed to <prefix>/+/measurement) and
+#      passes every message to esp_handle_measurement() below.
+#   3. A message is used ONLY if a technician's box is armed for that device;
+#      otherwise it is ignored. It goes to the technician whose box was armed
+#      most recently for that device. The page shows only the average (6th
+#      value) but sends all six back on save (tyre_readings_json). The server
+#      answers on <prefix>/<DEVICE_ID>/ack ({"success": true, "tyre": ...,
+#      "average": ...}, or {"success": false, "error": ...} for a bad message).
 #   4. The box KEEPS listening (even after it received a value) until the
 #      technician types, taps another tyre, taps away from a box that already
 #      holds an ESP32 value, or closes the wizard. A newer message replaces
 #      the older one.
 #
+# This is the same protocol and the same accept/ignore/reject rules as the
+# SMRT Technician Android app, so a gauge works with both.
+#
 # State is held in memory (one process). If you run several worker
 # processes, keep ESP traffic on one worker or move this to Redis/DB.
-ESP_API_KEY = os.environ.get("ESP_API_KEY", "local-test-key")
 # A tapped box keeps listening for as long as the technician's page keeps
 # polling (once a second). If the page goes away (tab closed, phone asleep)
 # the slot is dropped after this many seconds without a poll.
@@ -813,7 +825,7 @@ ESP_IDLE_TIMEOUT_SECONDS = 120
 ESP_MAX_TREAD_MM = 30.0            # same ceiling as the number input
 
 # The physical gauges. A technician picks one on the home page; each ESP32
-# sends its own DEVICE_ID with every measurement ("device_id" in the JSON).
+# publishes on a topic that carries its own DEVICE_ID (smrt/ESP_002/measurement).
 ESP_DEVICES = [
     {"id": "ESP_001", "label": "Device 1"},
     {"id": "ESP_002", "label": "Device 2"},
@@ -834,32 +846,28 @@ def _esp_prune(now=None):
             del esp_slots[user]
 
 
-def _esp_extract_message():
-    """Pull the semicolon string out of whatever the board sent: raw text,
-    a JSON string, a JSON object ({"data": "..."}), or form data."""
-    payload = request.get_json(silent=True)
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("value", "data", "message", "values", "measurement", "payload", "readings"):
-            if isinstance(payload.get(key), str):
-                return payload[key]
-            if isinstance(payload.get(key), list):
-                return ";".join(str(v) for v in payload[key])
-        # Any other field name: use the first string that looks like r1;...;avg
-        for v in payload.values():
-            if isinstance(v, str) and ";" in v:
-                return v
-        return None
-    if request.form:
-        for key in ("value", "data", "message", "values", "measurement", "payload"):
-            if request.form.get(key):
-                return request.form.get(key)
-        for v in request.form.values():
-            if ";" in v:
-                return v
-    raw = request.get_data(as_text=True)
-    return raw
+def esp_extract_message(payload):
+    """Pull the semicolon string out of whatever the board published: the raw
+    text, a quoted string, or JSON such as {"value": "..."} / {"values": [..]}
+    (same tolerance as the Android app)."""
+    text = (payload or "").strip()
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for key in ("value", "data", "message", "values", "measurement", "payload", "readings"):
+                v = obj.get(key)
+                if isinstance(v, str):
+                    return v
+                if isinstance(v, list):
+                    return ";".join(str(x) for x in v)
+            # Any other field name: the first string that looks like r1;...;avg
+            for v in obj.values():
+                if isinstance(v, str) and ";" in v:
+                    return v
+    return text
 
 
 def parse_esp_message(text):
@@ -882,71 +890,63 @@ def parse_esp_message(text):
     return values
 
 
-def _esp_device_id():
-    """Which gauge sent this message? JSON field, form field, header or query string."""
-    dev = None
-    body = request.get_json(silent=True)
-    if isinstance(body, dict):
-        dev = body.get("device_id") or body.get("device")
-    if not dev and request.form:
-        dev = request.form.get("device_id") or request.form.get("device")
-    dev = dev or request.headers.get("X-Device-ID") or request.args.get("device_id")
-    return str(dev).strip().upper() if dev else None
+def esp_handle_measurement(device, payload):
+    """One reading arrived on <prefix>/<device>/measurement.
 
+    Returns (note, ack): `note` is a short outcome for troubleshooting, `ack`
+    is the JSON dict to publish on <prefix>/<device>/ack, or None for no reply.
 
-def _esp_key_ok():
-    supplied = (
-        request.headers.get("X-API-Key")
-        or request.headers.get("X-Api-Key")
-        or request.args.get("api_key")
-    )
-    auth = request.headers.get("Authorization", "")
-    if not supplied and auth.lower().startswith("bearer "):
-        supplied = auth[7:].strip()
-    if not supplied:
-        body = request.get_json(silent=True)
-        if isinstance(body, dict):
-            supplied = body.get("api_key") or body.get("key")
-    return bool(supplied) and supplied == ESP_API_KEY
-
-
-@app.route("/api/esp/measurement", methods=["POST"])
-def esp_measurement():
-    if not _esp_key_ok():
-        return jsonify({"error": "Invalid or missing API key."}), 401
-    try:
-        values = parse_esp_message(_esp_extract_message())
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-
-    device = _esp_device_id()
-    if device and device not in ESP_DEVICE_IDS:
-        return jsonify({"error": f"Unknown device_id '{device}'."}), 400
-
+    Same order of checks as the Android app: first is anybody listening for
+    this device (if not, ignore silently - other phones/servers on the same
+    broker may be the intended receiver, so no error is sent), then validate
+    the message, then deliver it.
+    """
     now = datetime.now().timestamp()
     with esp_lock:
         _esp_prune(now)
         # Every armed box is still listening, even ones that already hold a
         # value - a new message simply replaces it (seq goes up by one).
         # Only technicians who selected THIS device receive its messages.
-        # (A sender that includes no device_id at all is treated as "any device".)
-        if device:
-            waiting = [(u, s) for u, s in esp_slots.items() if s.get("device") == device]
-        else:
-            waiting = list(esp_slots.items())
+        waiting = [(u, s) for u, s in esp_slots.items() if s.get("device") == device]
         if not waiting:
-            who = ESP_DEVICE_LABELS.get(device, "any device")
-            return jsonify({
-                "error": f"No technician is listening for {who}. "
-                         "Select it on the home page, tap a tyre field in the app, then send again."
-            }), 409
+            if not esp_slots:
+                return "ignored: open Add Vehicle and tap a tyre box first", None
+            return f"ignored: nobody is listening for {device}", None
+
+        try:
+            values = parse_esp_message(esp_extract_message(payload))
+        except ValueError as exc:
+            return f"rejected: {exc}", {"success": False, "error": str(exc)}
+
         # Most recently tapped field wins.
         user, slot = max(waiting, key=lambda us: us[1]["armed_at"])
         slot["result"] = values
         slot["seq"] += 1
         slot["received_at"] = now
         tyre = slot["tyre"]
-    return jsonify({"success": True, "tyre": tyre, "average": values[5], "device": device})
+    return f"used for tyre {tyre}", {"success": True, "tyre": tyre, "average": round(values[5], 2)}
+
+
+# The one MQTT connection for the whole server. Opened lazily by the first
+# technician request (ensure_started), never at import time.
+esp_link = esp_mqtt.EspLink(esp_mqtt.load_config(), esp_handle_measurement)
+
+
+@app.route("/technician/esp/status")
+@login_required(role="technician")
+def technician_esp_status():
+    """State of the gauge link for the light on the home page:
+    connected (green) / connecting (gold) / offline (red) / disabled."""
+    return jsonify(esp_link.ensure_started().status())
+
+
+@app.route("/technician/esp/reconnect", methods=["POST"])
+@login_required(role="technician")
+def technician_esp_reconnect():
+    """The red light was tapped: try to reach the broker again right away."""
+    esp_link.ensure_started()
+    esp_link.reconnect()
+    return jsonify(esp_link.status())
 
 
 @app.route("/technician/esp/arm", methods=["POST"])
@@ -959,6 +959,7 @@ def technician_esp_arm():
     device = session.get("device")
     if device not in ESP_DEVICE_IDS:
         return jsonify({"error": "Select your device on the home page first.", "code": "no_device"}), 409
+    esp_link.ensure_started()
     token = str(uuid.uuid4())
     now = datetime.now().timestamp()
     with esp_lock:

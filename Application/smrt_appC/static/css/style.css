@@ -712,6 +712,16 @@ button { font-family: inherit; cursor: pointer; }
 /* ---------------------------------------------------------------------- */
 /* Inline demo illustrations used inside tutorial steps                   */
 /* ---------------------------------------------------------------------- */
+/* "Choose Your Device" animation (hand + gauge + phone), drawn by static/js/device_demo.js */
+.demo-device-frame {
+  width: 100%;
+  aspect-ratio: 284 / 150;
+  background: #F1EDE4;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.demo-device-frame svg { display: block; width: 100%; height: 100%; }
+
 .demo-camera-frame {
   position: relative;
   width: 100%;
@@ -2545,6 +2555,28 @@ button { font-family: inherit; cursor: pointer; }
 }
 .device-select:focus { outline: none; border-color: var(--gold); }
 .device-panel.linked .device-select { border-color: #9CC5AC; }
+
+/* Gauge link light (green running / gold connecting / red error, tap to retry) */
+.dp-link {
+  --light: var(--gold);
+  flex: 0 0 100%;
+  display: flex; align-items: center; gap: 8px;
+  background: none; border: none; padding: 2px 0 0; margin: 0;
+  font: inherit; font-size: 13px; font-weight: 600; text-align: left;
+  color: var(--light);
+  cursor: default;
+}
+.dp-link.connected { --light: var(--success); }
+.dp-link.offline   { --light: var(--red); cursor: pointer; }
+.dp-link.disabled  { --light: var(--grey-text); }
+.dp-link:disabled  { opacity: 1; }
+.dp-link.offline:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 6px; }
+.dp-light { position: relative; width: 18px; height: 18px; flex: 0 0 auto; }
+.dp-light::before, .dp-light::after { content: ""; position: absolute; border-radius: 50%; background: var(--light); }
+.dp-light::before { inset: 0; opacity: 0.22; }
+.dp-light::after  { inset: 4px; }
+.dp-link-hint { font-weight: 500; text-decoration: underline; }
+
 @media (max-width: 480px) {
   .device-select { width: 100%; }
 }

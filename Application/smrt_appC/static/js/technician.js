@@ -677,3 +677,68 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   updateDeviceStatus();
 });
+
+
+/* ==========================================================================
+   Gauge link light (home page device panel)
+   The ESP32 gauges talk to the SERVER over MQTT; this light shows whether the
+   server's connection to the broker is up - the same light as the Android app:
+     green  "Server is running"   gold "Connecting..."   red "Server error" (tap to retry)
+   ========================================================================== */
+const ESP_LINK_TEXT = {
+  connected: 'Server is running',
+  connecting: 'Connecting\u2026',
+  offline: 'Server error',
+  disabled: 'Gauge link is switched off',
+};
+let espLinkState = 'connecting';
+
+function setEspLink(state, detail) {
+  espLinkState = state;
+  const btn = document.getElementById('esp-link');
+  const txt = document.getElementById('esp-link-text');
+  if (!btn || !txt) return;
+  btn.className = 'dp-link ' + state;
+  btn.disabled = state !== 'offline';           // only the red light is tappable
+  txt.textContent = ESP_LINK_TEXT[state] || ESP_LINK_TEXT.offline;
+  if (state === 'offline') {
+    const hint = document.createElement('span');
+    hint.className = 'dp-link-hint';
+    hint.textContent = ' \u00B7 tap to retry';
+    txt.appendChild(hint);
+  }
+  btn.title = detail || (state === 'offline' ? 'Tap to try connecting again' : '');
+}
+
+async function refreshEspLink() {
+  try {
+    const res = await fetch('/technician/esp/status', { cache: 'no-store' });
+    if (res.status === 401 || res.status === 403 || res.redirected) return;   // signed out: nothing to show
+    const data = await res.json();
+    setEspLink(data.link || 'offline', data.detail || data.last_message || '');
+  } catch (err) {
+    setEspLink('offline', "Can't reach the server");
+  }
+}
+
+async function retryEspLink() {
+  if (espLinkState !== 'offline') return;
+  setEspLink('connecting', '');
+  try {
+    const res = await fetch('/technician/esp/reconnect', { method: 'POST' });
+    const data = await res.json();
+    setEspLink(data.link || 'connecting', data.detail || '');
+  } catch (err) {
+    setEspLink('offline', "Can't reach the server");
+    return;
+  }
+  setTimeout(refreshEspLink, 1500);
+  setTimeout(refreshEspLink, 4500);
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  refreshEspLink();
+  setInterval(refreshEspLink, 5000);
+  // Coming back to the tab/phone: check the link straight away.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshEspLink(); });
+});

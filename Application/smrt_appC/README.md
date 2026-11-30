@@ -612,60 +612,103 @@ The technician home page has an **ESP32 Gauge** panel with a drop-down:
 chosen **once** there - not when adding a vehicle - and then applies to every
 vehicle the technician adds. It is kept in the login session, and the browser
 also remembers it so it is re-applied automatically at the next login on the
-same phone (the drop-down always shows what is active). Each ESP32 sends its
-fixed `device_id` with every message, and the server delivers it **only to
+same phone (the drop-down always shows what is active). Each ESP32 publishes on
+a topic that carries its own `DEVICE_ID`, and the server delivers it **only to
 technicians who selected that device**, so several technicians can work with
 different gauges at the same time. Tapping a tyre box with no device selected
 shows a hint and does not listen (typing still works).
 
+Under the drop-down is a **link light** (the same one as in the Android app):
+green **"Server is running"**, gold **"Connecting..."**, red **"Server error"**
+(tap it to retry). It shows whether the server's connection to the MQTT broker
+is up. Hover it for the reason when it is red.
+
 To add or rename devices edit `ESP_DEVICES` in `app.py`.
 
-### How it works
+### How the gauge talks to the app: MQTT (replaces the old HTTPS POST)
 
-1. Technician taps a tyre box. The page calls `POST /technician/esp/arm`
-   and shows a pulsing **"Listening for ESP32…"** under that box.
-2. The ESP32 sends `POST /api/esp/measurement` with JSON
-   `{"device_id": "ESP_002", "value": "r1;r2;r3;r4;r5;avg"}` (six floats
-   separated by `;`).
-3. The server gives the message to the technician who selected that device
-   (if several technicians selected the same device, the one who tapped a box
-   most recently).
-   Their page (polling `/technician/esp/poll` once a second) fills the box
-   with the **6th value (the average) only** and turns it green. All six
-   values are sent back on **Complete** and saved.
-4. **The box keeps listening after it has received a value.** While the
+The gauges no longer POST to the web server. They **publish to an MQTT broker**,
+exactly like they do for the SMRT Technician Android app, so one gauge works with
+the phone app and the web app alike:
+
+```
+topic     <prefix>/ESP_00N/measurement      N = 1, 2 or 3
+payload   r1;r2;r3;r4;r5;avg                e.g.  1.10;1.15;1.12;1.08;1.11;1.11
+reply     <prefix>/ESP_00N/ack              {"success":true,"tyre":"FL","average":1.11}
+                                            {"success":false,"error":"Expected 6 values ..."}
+```
+
+A browser cannot speak MQTT to a TCP broker, so **the Flask server is the MQTT
+client** (`esp_mqtt.py`): it stays subscribed to `<prefix>/+/measurement` and the
+technician's page still polls `/technician/esp/poll` once a second, as before.
+
+1. Technician taps a tyre box. The page calls `POST /technician/esp/arm` and shows
+   a pulsing **"Listening for ESP32..."** under that box.
+2. The ESP32 publishes its six values to `<prefix>/ESP_00N/measurement`.
+3. The server uses a message **only if a box is armed for that device**; otherwise
+   it is ignored silently (no reply, so a phone and the web app can share a broker
+   without sending conflicting replies). If several technicians selected the same
+   device, the one who tapped a box most recently gets it. The page fills the box
+   with the **6th value (the average) only** and turns it green. All six values
+   are sent back on **Complete** and saved.
+4. The server publishes the ack. A bad message (not exactly six numbers, a value
+   outside 0-30 mm, text instead of a number) is **rejected with an error ack** and
+   never reaches the page.
+5. **The box keeps listening after it has received a value.** While the
    technician stays in the box, every new message *replaces* the previous
-   readings (the box updates and a toast says "ESP32 reading updated").
-   Listening stops when the technician types in the box, taps another tyre,
-   taps away from a box that already holds an ESP32 value, or closes/completes
-   the wizard. (A box that has *not* received anything yet keeps waiting even
-   if the phone keyboard is dismissed.) Typing over an ESP32 value turns that
-   tyre into a manual entry (its readings are discarded). Tapping the box
-   again starts a fresh measurement.
+   readings. Listening stops when the technician types in the box, taps another
+   tyre, taps away from a box that already holds an ESP32 value, or closes/completes
+   the wizard. Typing over an ESP32 value turns that tyre into a manual entry.
 
-`POST /api/esp/measurement` details:
+Accepted payload forms (same tolerance as the Android app): the raw text, a quoted
+string, a trailing `;`, spaces around the numbers, or JSON such as `{"value": "..."}`,
+`{"values": [..six numbers..]}` or any field holding the `a;b;c;d;e;avg` string.
 
-- **Auth:** API key `local-test-key` by default; override with the
-  `ESP_API_KEY` environment variable. Accepted as `X-API-Key: ...`,
-  `Authorization: Bearer ...`, `?api_key=...`, or an `api_key` JSON field.
-- **Device:** `device_id` in the JSON (also accepted: `device`, form field,
-  `X-Device-ID` header, `?device_id=`). Unknown ids get `400`. A sender that
-  sends no device id at all is treated as "any device" (old behaviour).
-- **Body:** raw text (`1.1;1.2;1.3;1.2;1.1;1.18`), a JSON string, or JSON/form
-  with a `data` / `message` / `values` / `measurement` / `payload` field.
-  A trailing `;` is tolerated.
-- **Responses:** `200` accepted · `400` not exactly six numbers, or a value
-  outside 0-30 mm or unknown device · `401` bad key · `409` nobody has
-  selected that device and is listening (select it, tap a tyre box, then send
-  again).
-- While a page is open, it polls once a second, which keeps its box armed.
-  If the page goes away (tab closed, phone asleep) the box is dropped after
-  120 s without a poll (`ESP_IDLE_TIMEOUT_SECONDS`). Listening state lives in
-  memory, so run a single server process (the default `python3 app.py` is fine).
+**Settings** (`.env.local`, or the environment variables on Render; the same names as
+the Android app's `smrt.properties`):
 
-`esp_test_sender.py` imitates a board so you can test without hardware:
-`python3 esp_test_sender.py ESP_002 1.1 1.2 1.3 1.2 1.1` (it computes the
-average), or pass six numbers to send them exactly as given.
+| Variable | Meaning |
+|---|---|
+| `MQTT_URI` | `tcp://host:1883` or `ssl://host:8883`. **Blank = Eclipse's free public test broker** (`test.mosquitto.org`, no login), built in, so it works with nothing configured. |
+| `MQTT_USER` / `MQTT_PASSWORD` | Only for your own broker. |
+| `MQTT_TOPIC_PREFIX` | Topic prefix. Default on the public broker: `smrt-2d736b85`. Use `smrt` with the `broker/acl.conf` in this project. |
+| `MQTT_ENABLED` | `0` switches the gauge link off (offline work). The light then shows "Gauge link is switched off". |
+
+> **Public broker = anyone can read and publish.** The private topic prefix is your
+> only privacy, so keep it unique and use the **same** value in the web app, the
+> Android app and the simulator. For real use run your own broker: see
+> `broker/SETUP.md` (Mosquitto with TLS on 8883, a login for the gauges and one for
+> the apps, and an access-control list so a gauge login can only publish readings
+> and the app login can only listen for them and reply).
+
+**Connection behaviour:** the link opens on the first technician page load (never at
+import time, so Flask's debug reloader and tests don't open a second one), retries
+every 4 seconds if the broker is unreachable, renews its subscription after every
+reconnect, and uses MQTT 3.1.1 with a clean session and a 30 s keep-alive, like the
+Android app. It only needs **outbound** access to the broker (fine on Render or
+behind ngrok).
+
+**Run a single server process.** The arming state and the MQTT connection live in
+memory: two processes would both receive every reading. Use one gunicorn worker
+(`gunicorn app:app --workers 1 --threads 8`) or the default `python3 app.py`.
+While a page is open it polls once a second, which keeps its box armed; if the page
+goes away (tab closed, phone asleep) the box is dropped after 120 s without a poll
+(`ESP_IDLE_TIMEOUT_SECONDS`).
+
+**Test without hardware:**
+
+```bash
+python3 tools/esp32_simulator.py                      # Device 2: press Enter to publish a random reading
+python3 tools/esp32_simulator.py 3                    # Device 3
+python3 tools/esp32_simulator.py ESP_002 1.1 1.2 1.3 1.2 1.1        # one reading (average added)
+python3 tools/esp32_simulator.py ESP_002 1.1 1.2 1.3 1.2 1.1 1.18   # six values exactly as given
+python3 tools/listen_test.py                          # second window: prints every reading reaching the broker
+```
+
+Both tools read the same `MQTT_*` settings as the app and print the app's ack. Select
+the same device on the home page, tap a tyre box ("Listening..."), then run one.
+The old `esp_test_sender.py` and the `/api/esp/measurement` endpoint (and its
+`ESP_API_KEY`) are gone: any firmware that still POSTs over HTTPS must publish to MQTT instead.
 
 ### Staff dashboard: range bars
 
@@ -687,7 +730,13 @@ In an expanded card, every ESP32-measured tyre shows a range bar:
 
 ### Tutorials
 
-Technician tutorial: the tyre step now mentions both methods, plus two new
+Technician tutorial: the **"Choose Your Device"** step now has a hands-and-phone
+animation (same as the Android app): a thumb presses the gauge's button, a message
+travels over the internet, and the tyre box on the phone fills in with the reading.
+It is drawn by `static/js/device_demo.js` (any tutorial step can start such an
+animation with a `data-demo="..."` container; see `_tutStartDemos` in `tutorial.js`),
+and it shows one still frame if the system has "reduce motion" switched on.
+The tyre step now mentions both methods, plus two new
 steps ("Measure with the ESP32 Gauge" with a live listening-to-received demo
 that also explains re-measuring replaces the old value, and "Typing Still
 Works"). Staff tutorial: new "ESP32 Range Bars" step with a sample bar that

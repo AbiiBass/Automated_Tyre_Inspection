@@ -9,7 +9,8 @@
        icon: "fa-xyz",         // used only for steps with no target (fallback modal)
        target: () => Element|null,   // optional: real element to spotlight
        placement: "bottom"|"top"|"left"|"right",  // tooltip side, default "bottom"
-       demoHtml: "<div>...</div>",   // optional inline illustration
+       demoHtml: "<div>...</div>",   // optional inline illustration (an element with data-demo="name"
+                                //   starts window.TutorialDemos[name] - see _tutStartDemos)
        enter: () => {},        // optional: runs before this step is shown
                                 //   (open a modal, expand a card, start a demo…)
        exit: () => {},         // optional: runs when leaving this step
@@ -92,6 +93,20 @@ function goToTutorialStep(newIndex) {
   renderTutorialStep();
 }
 
+/* Animated demos (drawn by script, not CSS) mark their container with data-demo="name"
+   and register window.TutorialDemos[name] = function (container) { ... }.
+   Called every time a step's demo markup is put on screen; an animation stops by itself
+   once its container is removed (next step) or stays hidden (tour closed). */
+function _tutStartDemos(root) {
+  if (!root || !window.TutorialDemos) return;
+  root.querySelectorAll('[data-demo]').forEach(function (el) {
+    const start = window.TutorialDemos[el.getAttribute('data-demo')];
+    if (typeof start === 'function') {
+      try { start(el); } catch (e) { /* a broken demo must never break the tour */ }
+    }
+  });
+}
+
 function renderTutorialStep() {
   const steps = _tutSteps();
   if (steps.length === 0) return;
@@ -124,6 +139,7 @@ function _showFallbackModal(step) {
   document.getElementById('tutorial-progress-label').textContent =
     `Step ${tutorialStepIndex + 1} of ${steps.length}`;
   document.getElementById('tutorial-demo-slot').innerHTML = step.demoHtml || '';
+  _tutStartDemos(document.getElementById('tutorial-demo-slot'));
 
   const dotsWrap = document.getElementById('tutorial-dots');
   dotsWrap.innerHTML = '';
@@ -195,6 +211,7 @@ function _showCoachmark(step, targetEl) {
   document.getElementById('cm-title').textContent = step.title;
   document.getElementById('cm-text').innerHTML = step.text;
   document.getElementById('cm-demo').innerHTML = step.demoHtml || '';
+  _tutStartDemos(document.getElementById('cm-demo'));
 
   const dotsWrap = document.getElementById('cm-dots');
   dotsWrap.innerHTML = '';
