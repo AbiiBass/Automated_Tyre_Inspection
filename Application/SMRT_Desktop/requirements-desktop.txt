@@ -1,0 +1,5 @@
+# Everything needed to run AND build the desktop exe.
+#   pip install -r requirements-desktop.txt
+-r requirements.txt
+pywebview>=5.0
+pyinstaller>=6.0
