@@ -1,5 +1,6 @@
 
 import json
+import string
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 import math
@@ -10,6 +11,9 @@ import math
 host = None
 
 while host not in [1, 2]:
+    # Fixed device identification
+    # number = input("Enter device number (1 to 3): ").strip()
+    DEVICE_ID = "ESP_00" + str(input("Enter device number (1 to 3):"))
     host = int(input("Ngrok(1) Render(2): ").strip())
     if host == 1:
         SERVER_URL = "https://devotee-unsuited-moisture.ngrok-free.dev/api/esp/measurement"
@@ -26,8 +30,7 @@ while host not in [1, 2]:
 # API_KEY = "local-test-key"
 # API_KEY = "smrt-ee4002d-capstone-espboards"
 
-# Fixed device identification
-DEVICE_ID = "ESP_002"
+
 
 # ========================================
 # SEND MEASUREMENTS
