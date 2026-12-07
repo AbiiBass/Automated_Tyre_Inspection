@@ -30,10 +30,11 @@ The ESP32 publishes each measurement to your Mosquitto broker; the app (signed i
 internet) receives it instantly - no shared network needed.
 
     topic    smrt/ESP_00N/measurement     (N = 1, 2 or 3)
-    payload  r1;r2;r3;r4;r5;avg           e.g.  1.10;1.15;1.12;1.08;1.11;1.11
+    payload  r1;r2;...;rN;avg             N can vary (2 to 30 values); the LAST value is always the average
+                                          e.g.  1.10;1.15;1.12;1.11   or   1.10;1.15;1.12;1.08;1.11;1.11
     reply    smrt/ESP_00N/ack             small JSON from the app (success / error)
 
-The tyre box shows only the average (6th value); all six are saved with the inspection, so SMRT Staff
+The tyre box shows only the last value (the average); every value is saved with the inspection, so SMRT Staff
 still see every reading. A message is accepted only while a tyre box is tapped ("Listening...") and
 the sender matches the device selected on the home screen.
 

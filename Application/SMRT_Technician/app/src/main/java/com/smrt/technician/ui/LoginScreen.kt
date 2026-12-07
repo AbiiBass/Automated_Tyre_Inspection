@@ -40,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -72,7 +73,7 @@ fun LoginScreen(
         if (username.isNotBlank() && password.isNotEmpty()) onSubmit(username, password)
     }
 
-    Column(Modifier.fillMaxSize().background(Paper)) {
+    Column(Modifier.fillMaxSize().background(DarkBrown)) {
         HazardRail()
         Column(
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -82,11 +83,15 @@ fun LoginScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .shadow(8.dp, RoundedCornerShape(22.dp))
-                    .background(Color.White, RoundedCornerShape(22.dp))
-                    .padding(24.dp),
+                    .shadow(10.dp, RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color.White),
             ) {
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                // Black header: logo + title (white so it can be read)
+                Column(
+                    Modifier.fillMaxWidth().background(Color.Black).padding(horizontal = 24.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Image(
                         painterResource(R.drawable.smrt_logo), "SMRT",
                         Modifier.height(56.dp), contentScale = ContentScale.Fit,
@@ -94,13 +99,14 @@ fun LoginScreen(
                     Spacer(Modifier.height(12.dp))
                     Text(
                         "Fleet Tyre & Odometer Inspection",
-                        fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = InkSoft,
+                        fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = Color.White,
                         textAlign = TextAlign.Center,
                     )
-                    Text("Sign in to continue", color = GreyText, fontSize = 14.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text("Sign in to continue", color = Color(0xFFD8D2C8), fontSize = 14.sp)
                 }
-                Spacer(Modifier.height(20.dp))
-
+                // White part with the sign-in fields (unchanged)
+                Column(Modifier.fillMaxWidth().background(Color.White).padding(24.dp)) {
                 if (error != null) {
                     Row(
                         Modifier
@@ -183,10 +189,11 @@ fun LoginScreen(
                         Text("Sign In", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }
                 }
+                }
             }
         }
         Box(Modifier.fillMaxWidth().padding(bottom = 16.dp), contentAlignment = Alignment.Center) {
-            Text("SMRT Fleet Inspection System", color = GreyText, fontSize = 12.sp)
+            Text("SMRT Fleet Inspection System", color = Color(0xFFD8C9BC), fontSize = 12.sp)
         }
     }
 }

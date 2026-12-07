@@ -28,7 +28,7 @@ class SaveRequest(
     val odometerJpeg: ByteArray?,
     val routeType: String,
     val tyres: Map<String, Double>,
-    /** ESP32 tyres only: [r1..r5, avg]. */
+    /** ESP32 tyres only: [r1..rN, avg]; N varies and the last value is the average. */
     val tyreReadings: Map<String, List<Double>>,
 )
 
@@ -110,8 +110,8 @@ object Repository {
             val o = JSONObject(json)
             o.keys().asSequence().mapNotNull { k ->
                 val arr = o.optJSONArray(k) ?: return@mapNotNull null
-                if (arr.length() != 6) return@mapNotNull null
-                k to List(6) { arr.getDouble(it) }
+                if (arr.length() < 2) return@mapNotNull null
+                k to List(arr.length()) { arr.getDouble(it) }
             }.toMap()
         }.getOrDefault(emptyMap())
     }
@@ -125,10 +125,10 @@ object Repository {
         val valid = type.allTyres.map { it.code }.toSet()
         val out = LinkedHashMap<String, List<Double>>()
         for ((code, vals) in raw) {
-            if (code !in valid || vals.size != 6) continue
+            if (code !in valid || vals.size < 2) continue
             if (vals.any { it.isNaN() || it.isInfinite() }) continue
             val saved = tyres[code] ?: continue
-            if (kotlin.math.abs(saved - vals[5]) > 0.006) continue
+            if (kotlin.math.abs(saved - vals.last()) > 0.006) continue
             out[code] = vals
         }
         return out

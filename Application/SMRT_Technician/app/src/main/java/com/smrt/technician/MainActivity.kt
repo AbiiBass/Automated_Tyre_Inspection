@@ -108,7 +108,9 @@ private fun AppRoot(vm: MainViewModel) {
                     onTyreFocus = vm::onTyreFocus,
                     onTyreBlur = vm::onTyreBlur,
                     onTyreInput = vm::onTyreInput,
-                    onComplete = vm::submit,
+                    onComplete = vm::onComplete,
+                    onConfirmManual = vm::confirmManualSubmit,
+                    onCancelManual = vm::cancelManualSubmit,
                 )
             }
 

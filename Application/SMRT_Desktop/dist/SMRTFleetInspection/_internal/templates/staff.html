@@ -187,7 +187,7 @@
               <div class="tyre-chip-row">
                 {% for row in cfg.rows %}
                   {% for t in row.left + row.right %}
-                  <span class="tyre-chip {{ 'flag' if v.tyres.get(t.code) is not none and v.tyres.get(t.code)|float < 5 else '' }}" {% if v.tyre_readings.get(t.code) %}title="ESP32 average of 5 readings"{% endif %}>{{ t.code }} {{ v.tyres.get(t.code, '—') }}</span>
+                  <span class="tyre-chip {{ 'flag' if v.tyres.get(t.code) is not none and v.tyres.get(t.code)|float < 5 else '' }}" {% if v.tyre_readings.get(t.code) %}title="ESP32 average of {{ v.tyre_readings.get(t.code)|length - 1 }} reading{{ '' if v.tyre_readings.get(t.code)|length == 2 else 's' }}"{% endif %}>{{ t.code }} {{ v.tyres.get(t.code, '—') }}</span>
                   {% endfor %}
                 {% endfor %}
               </div>
@@ -283,7 +283,7 @@
                   <tr>
                     <td class="t-label">{{ t.label }}</td>
                     <td class="t-bar">
-                      {% if rd and rd|length == 6 %}
+                      {% if rd and rd|length >= 2 %}
                       <div class="range-bar" data-label="{{ t.label }}" data-readings='{{ rd|tojson }}'></div>
                       {% else %}
                       <span class="manual-tag" title="Entered by hand: a single reading, no ESP32 spread">Manual entry</span>
@@ -576,7 +576,7 @@
       },
       {
         title: "ESP32 Range Bars",
-        text: "Tyres measured with the ESP32 gauge show a <strong>range bar</strong>. The line runs from that tyre's <strong>lowest reading</strong> (left end) to its <strong>highest</strong> (right end), so a long line means the five readings disagreed. Each <strong>gold point</strong> is a reading; readings with the <strong>same value share one point</strong> with a ×2, ×3… badge. The <strong>red diamond</strong> above the line is the <strong>average</strong>. Every reading is also listed as a chip underneath. <strong>Click any point or chip</strong> to see its exact value in a floating label (click again, press Esc, or click elsewhere to close it). Tyres typed in by hand show a <strong>Manual entry</strong> tag instead, because they only have one value.",
+        text: "Tyres measured with the ESP32 gauge show a <strong>range bar</strong>. The line runs from that tyre's <strong>lowest reading</strong> (left end) to its <strong>highest</strong> (right end), so a long line means the readings disagreed. Each <strong>gold point</strong> is a reading; readings with the <strong>same value share one point</strong> with a ×2, ×3… badge. The <strong>red diamond</strong> above the line is the <strong>average</strong>. Every reading (however many the gauge sent) is also listed as a chip underneath. <strong>Click any point or chip</strong> to see its exact value in a floating label (click again, press Esc, or click elsewhere to close it). Tyres typed in by hand show a <strong>Manual entry</strong> tag instead, because they only have one value.",
         target: () => document.querySelector('.inspection-card.expanded .range-bar') || document.querySelector('.inspection-card.expanded .ic-tyres'),
         placement: 'left',
         enter: _tutExpandDemoCard,
@@ -635,7 +635,7 @@
       },
       {
         title: "Delete Selected, or Cancel",
-        text: "Tap <strong>Delete Selected</strong> to permanently remove just the vehicles you ticked, or <strong>Cancel Selection</strong> to back out — nothing is deleted unless you confirm.",
+        text: "Tap <strong>Delete Selected</strong> to permanently remove just the vehicles you ticked (they also disappear from Fleet Overview), or <strong>Cancel Selection</strong> to back out — nothing is deleted unless you confirm.",
         target: () => document.getElementById('delete-selected-btn'),
         placement: 'bottom'
       },

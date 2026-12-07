@@ -37,6 +37,7 @@ enum class LinkState { CONNECTING, CONNECTED, OFFLINE }
 object EspReceiver {
 
     private const val MAX_TREAD_MM = 30.0
+    private const val MAX_VALUES = 30
 
     private val _events = MutableSharedFlow<EspEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<EspEvent> = _events.asSharedFlow()
@@ -213,7 +214,7 @@ object EspReceiver {
         ack(
             device,
             JSONObject().put("success", true).put("tyre", tyre)
-                .put("average", String.format(Locale.US, "%.2f", values[5]).toDouble()),
+                .put("average", String.format(Locale.US, "%.2f", values.last()).toDouble()),
         )
     }
 
@@ -244,12 +245,15 @@ object EspReceiver {
         return text
     }
 
-    /** "1.1;1.2;1.3;1.2;1.1;1.18" -> six doubles (same rules as parse_esp_message in app.py). */
+    /**
+     * "1.1;1.2;1.3;1.2;1.18" -> [1.1, 1.2, 1.3, 1.2, 1.18]
+     * Any number of values (at least 2, at most 30); the LAST value is always the average.
+     */
     private fun parseMessage(text: String): List<Double> {
         val cleaned = text.trim().trim('"', '\'').trim().trimEnd(';').trim()
         val parts = cleaned.split(";").map { it.trim() }
-        if (parts.size != 6) {
-            throw IllegalArgumentException("Expected 6 values separated by ';' but got ${parts.size}.")
+        if (parts.size < 2 || parts.size > MAX_VALUES) {
+            throw IllegalArgumentException("Expected 2 to $MAX_VALUES values separated by ';' but got ${parts.size}.")
         }
         return parts.map { p ->
             val v = p.toDoubleOrNull() ?: throw IllegalArgumentException("'$p' is not a number.")

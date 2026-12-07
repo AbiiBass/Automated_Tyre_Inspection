@@ -181,6 +181,12 @@ button { font-family: inherit; cursor: pointer; }
 .password-wrap input {
   padding-right: 48px;
 }
+/* Edge / WebView2 (the desktop app's window) draws its OWN "reveal password" eye inside every
+   password box. These boxes already have our own eye button, so hide the browser's duplicate. */
+.password-wrap input::-ms-reveal,
+.password-wrap input::-ms-clear {
+  display: none;
+}
 
 .toggle-password {
   position: absolute;

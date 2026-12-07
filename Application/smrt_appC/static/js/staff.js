@@ -594,7 +594,8 @@ function openClearAllWarning() {
     scopeText.innerHTML = `This will <strong>permanently delete the ${count} vehicle` +
       `${count === 1 ? '' : 's'} currently shown</strong> on the dashboard — every photo, ` +
       `tyre reading, and plate/odometer entry for them — based on whatever date, route, and ` +
-      `vehicle type filters are active right now. Anything filtered out and not shown is left alone.`;
+      `vehicle type filters are active right now. Anything filtered out and not shown is left alone. ` +
+      `They will also disappear from Fleet Overview.`;
   }
   document.getElementById('clear-warning-overlay').classList.add('open');
 }
@@ -800,7 +801,7 @@ function openDeleteSelectedWarning() {
   if (selectedCardIds.size === 0) return;
   document.getElementById('delete-selected-text').innerHTML =
     `Delete the <strong>${selectedCardIds.size}</strong> selected vehicle${selectedCardIds.size === 1 ? '' : 's'}? ` +
-    `This cannot be undone.`;
+    `They will also disappear from Fleet Overview. This cannot be undone.`;
   document.getElementById('delete-selected-overlay').classList.add('open');
 }
 
@@ -846,13 +847,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
 /* ==========================================================================
    Tyre range bars (ESP32 readings)
-   An ESP32 tyre carries [r1, r2, r3, r4, r5, average].
+   An ESP32 tyre carries [r1, r2, ... rN, average]: ANY number of readings,
+   and the LAST value is always the average.
 
    - The line runs from the LOWEST reading to the HIGHEST reading: both ends
      of the line are checkpoints, nothing extends beyond them.
    - Readings with the same value share ONE checkpoint (a small "x2" badge
      says how many), and its label lists which readings they are.
-   - If all five readings are identical there is just one checkpoint and no line.
+   - If all the readings are identical there is just one checkpoint and no line.
    - The average is the red diamond above the line, so it can never cover a
      checkpoint, and every individual reading is also listed as a chip under
      the bar. Hover a chip to light up its checkpoint, click to read it out.
@@ -880,8 +882,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // Exposed so the tutorial can draw the very same bar as a demo.
   window.buildRangeBarHtml = function (values, label) {
     const lbl = label || 'Tyre';
-    const reads = values.slice(0, 5).map(Number);
-    const avg = Number(values[5]);
+    const nums = values.map(Number);
+    const avg = nums[nums.length - 1];        // the LAST value is always the average
+    const reads = nums.slice(0, -1);          // everything before it is a reading (any number)
+    if (!reads.length) return '';
     const groups = groupReadings(reads);
     const lo = Math.min(...groups.map(g => g.value));
     const hi = Math.max(...groups.map(g => g.value));
@@ -919,7 +923,8 @@ document.addEventListener('DOMContentLoaded', () => {
     (root || document).querySelectorAll('.range-bar:not([data-ready])').forEach(el => {
       let values;
       try { values = JSON.parse(el.getAttribute('data-readings')); } catch (e) { return; }
-      if (!Array.isArray(values) || values.length !== 6) return;
+      // [r1..rN, avg]: any number of readings, but at least one plus the average.
+      if (!Array.isArray(values) || values.length < 2 || !values.every(v => isFinite(Number(v)))) return;
       el.innerHTML = window.buildRangeBarHtml(values, el.getAttribute('data-label'));
       el.setAttribute('data-ready', '1');
     });

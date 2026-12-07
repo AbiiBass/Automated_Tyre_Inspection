@@ -594,14 +594,14 @@ behind afterward (no open context menus, no leftover selection mode, no
 checked boxes, no modal left open).
 
 
-## ESP32 tyre gauge (5 readings + average per tyre)
+## ESP32 tyre gauge (any number of readings + the average per tyre)
 
 Tyres can now be recorded two ways, per tyre, on the same vehicle:
 
 | Method | What is stored |
 |---|---|
 | Typed by hand | One value in `tyres_json` (exactly as before). No entry in `tyre_readings_json`. |
-| ESP32 gauge | The **average** in `tyres_json` (so the spreadsheet export, Fleet Overview, chips and flags keep working unchanged) **plus** all six numbers in the new `tyre_readings_json` column: `{"FL": [r1, r2, r3, r4, r5, avg]}`. |
+| ESP32 gauge | The **average** in `tyres_json` (so the spreadsheet export, Fleet Overview, chips and flags keep working unchanged) **plus** every value in the `tyre_readings_json` column: `{"FL": [r1, r2, ... rN, avg]}` - N can be **any number** (at least 1 reading + the average, at most 99) and the **last value is always the average**. |
 
 Old rows that predate the column load fine (they are simply "manual").
 
@@ -633,7 +633,7 @@ the phone app and the web app alike:
 
 ```
 topic     <prefix>/ESP_00N/measurement      N = 1, 2 or 3
-payload   r1;r2;r3;r4;r5;avg                e.g.  1.10;1.15;1.12;1.08;1.11;1.11
+payload   r1;r2;...;rN;avg                   e.g.  1.10;1.15;1.12;1.08;1.11;1.11   (any N; the LAST value is the average)
 reply     <prefix>/ESP_00N/ack              {"success":true,"tyre":"FL","average":1.11}
                                             {"success":false,"error":"Expected 6 values ..."}
 ```
@@ -644,14 +644,14 @@ technician's page still polls `/technician/esp/poll` once a second, as before.
 
 1. Technician taps a tyre box. The page calls `POST /technician/esp/arm` and shows
    a pulsing **"Listening for ESP32..."** under that box.
-2. The ESP32 publishes its six values to `<prefix>/ESP_00N/measurement`.
+2. The ESP32 publishes its values (any number of readings, then the average) to `<prefix>/ESP_00N/measurement`.
 3. The server uses a message **only if a box is armed for that device**; otherwise
    it is ignored silently (no reply, so a phone and the web app can share a broker
    without sending conflicting replies). If several technicians selected the same
    device, the one who tapped a box most recently gets it. The page fills the box
-   with the **6th value (the average) only** and turns it green. All six values
-   are sent back on **Complete** and saved.
-4. The server publishes the ack. A bad message (not exactly six numbers, a value
+   with the **last value (the average) only** and shows a green **✔ Received**. Every value
+   is sent back on **Complete** and saved.
+4. The server publishes the ack. A bad message (fewer than 2 numbers, more than 100, a value
    outside 0-30 mm, text instead of a number) is **rejected with an error ack** and
    never reaches the page.
 5. **The box keeps listening after it has received a value.** While the
@@ -662,7 +662,7 @@ technician's page still polls `/technician/esp/poll` once a second, as before.
 
 Accepted payload forms (same tolerance as the Android app): the raw text, a quoted
 string, a trailing `;`, spaces around the numbers, or JSON such as `{"value": "..."}`,
-`{"values": [..six numbers..]}` or any field holding the `a;b;c;d;e;avg` string.
+`{"values": [..numbers..]}` or any field holding the `r1;r2;...;avg` string.
 
 **Settings** (`.env.local`, or the environment variables on Render; the same names as
 the Android app's `smrt.properties`):
@@ -700,8 +700,10 @@ goes away (tab closed, phone asleep) the box is dropped after 120 s without a po
 ```bash
 python3 tools/esp32_simulator.py                      # Device 2: press Enter to publish a random reading
 python3 tools/esp32_simulator.py 3                    # Device 3
-python3 tools/esp32_simulator.py ESP_002 1.1 1.2 1.3 1.2 1.1        # one reading (average added)
-python3 tools/esp32_simulator.py ESP_002 1.1 1.2 1.3 1.2 1.1 1.18   # six values exactly as given
+python3 tools/esp32_simulator.py -n 9                 # random message with 9 readings + the average
+python3 tools/esp32_simulator.py ESP_002 1.1 1.2 1.3 1.2 1.1 1.18   # values exactly as given (last = average)
+python3 tools/esp32_simulator.py ESP_002 1.0 1.2 1.1                # any count: 2 readings + average
+python3 tools/esp32_simulator.py ESP_002 -a 1.1 1.2 1.3             # -a: the average is computed for you
 python3 tools/listen_test.py                          # second window: prints every reading reaching the broker
 ```
 
@@ -718,10 +720,10 @@ In an expanded card, every ESP32-measured tyre shows a range bar:
   both ends of the line are checkpoints, and nothing extends beyond them.
 - Each **gold point** is a reading. Readings with the **same value share one
   point**, with a ×2 / ×3… badge; clicking it names which readings they are
-  (e.g. "Readings 3, 4 and 5: 12.00 mm"). If all five readings are identical
+  (e.g. "Readings 3, 4 and 5: 12.00 mm"). If all the readings are identical
   there is a single point and no line.
 - The **red diamond** above the line is the average (it never covers a point).
-- **Every individual reading is also listed as a chip** (R1 … R5) under the
+- **Every individual reading is also listed as a chip** (R1 … RN, however many the gauge sent) under the
   bar. Hovering a chip lights up its point; clicking a chip or a point shows
   the exact value in a floating label (click again, Esc, or click elsewhere to
   close).
@@ -758,7 +760,7 @@ Opening a vehicle card no longer fills the screen with the photos:
   below it.
 - **Right column:** the **Route Type** switch (buses / double deckers only) at
   the top, then **Tyre Tread Depth** - one row per tyre with its range bar,
-  the five reading chips and the average.
+  a chip for every reading and the average.
 - Screens narrower than about 720 px stack the columns (photos side by side
   when they fit); on phones each tyre becomes "name + average" on one line
   with its range bar full width underneath.
@@ -811,9 +813,15 @@ The downloaded Excel workbook is unchanged (still odometer + tread charts).
 - **Pending count:** vehicles missing a plate and/or odometer can't sync. The page
   shows how many are "yet to be updated" (split by vehicle type and by what's
   missing) with a **Fill in on Dashboard** button that opens `/staff?incomplete=1`.
-- **History is kept.** Deleting / clearing Dashboard rows does not remove their
-  snapshots; only **Clear Fleet History** does (and still-present Dashboard
-  vehicles sync back in on the next page load).
+- **Fleet Overview mirrors the Dashboard.** It only shows vehicles that exist on the
+  Dashboard right now: deleting a vehicle there (Delete Selected, Clear All Data, a
+  technician deleting their own inspection, or the Android app deleting in the
+  database) removes its snapshot here the next time the page loads, and a vehicle that
+  is no longer complete (plate or odometer cleared) drops out too. Old snapshots from
+  the spreadsheet-upload era that match no Dashboard vehicle are removed the first time
+  the page loads, so **download a copy first** (Download All Data) if you still need them.
+  The **Fleet-only** removals below ("Delete Selected" / "Clear Fleet History") still just
+  hide vehicles from this page while they stay on the Dashboard.
 
 ## Dashboard filters
 
@@ -844,3 +852,25 @@ The downloaded Excel workbook is unchanged (still odometer + tread charts).
   "N Dashboard vehicles you removed from this page are being skipped -
   **Restore removed vehicles**" (`POST /staff/fleet_overview/restore`), which clears the
   exclusions and re-syncs.
+
+
+## Technician side: "Received" vs "Manually Added", confirmation, clickable tyres
+
+Each tyre box now says where its value came from:
+
+| Value | Shown under the box | Saved as |
+|---|---|---|
+| Sent by the gauge over MQTT (any number of readings, last = average) | green **✔ Received** (plus "average of N readings") | the average in `tyres_json` and every value in `tyre_readings_json` |
+| Typed by hand | orange **✔ Manually Added** | one number in `tyres_json`, no readings |
+| Empty | nothing | - |
+
+- Typing over a gauge value turns that tyre into **Manually Added** (its readings are discarded); emptying
+  the box clears the label. When an existing inspection is opened for editing, each box shows its label too.
+- **Complete** asks before saving if any tyre was added manually: a pop-up "Values added manually" lists those
+  tyres (e.g. *Front Left: 3.40 mm*) and asks "Are you sure you want to continue?" with **Cancel** (stay and
+  keep editing) and **Confirm** (save). No pop-up when every tyre came from the gauge, and the usual
+  "enter the tread depth for ..." checks still come first.
+- **The tyres in the diagram are buttons.** Tapping a tyre selects that tyre's text box (same as tapping the
+  box: the tyre lights up gold and the page starts listening for the gauge). They also work from the keyboard
+  (Tab to a tyre, Enter or Space).
+- The technician tutorial mentions all of this (diagram tyres, Received, Manually Added, the confirmation).

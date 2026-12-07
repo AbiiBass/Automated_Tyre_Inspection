@@ -376,7 +376,7 @@
       },
       {
         title: "Measure with the ESP32 Gauge",
-        text: "Instead of typing, just <strong>tap the tyre's box</strong> and measure with the ESP32 gauge. The box shows <strong>“Listening for ESP32…”</strong> with a pulsing dot; when the gauge sends its 5 readings, the box fills in by itself with the <strong>average</strong> and turns green — like the first box is doing now. Only the average is shown here, but all 5 readings are saved for the staff team. (It listens to the device you chose on the home screen.) <strong>The box keeps listening while you stay in it</strong>: measure again and the new reading <strong>replaces</strong> the old one. Tap away (or tap another tyre) when you're happy with the value.",
+        text: "Instead of typing, just <strong>tap the tyre's box</strong> and measure with the ESP32 gauge. The box shows <strong>“Listening for ESP32…”</strong> with a pulsing dot; when the gauge sends its readings, the box fills in by itself with the <strong>average</strong> and turns green — like the first box is doing now. Only the average is shown here, but every reading is saved for the staff team. (It listens to the device you chose on the home screen.) <strong>The box keeps listening while you stay in it</strong>: measure again and the new reading <strong>replaces</strong> the old one. Tap away (or tap another tyre) when you're happy with the value.",
         target: () => document.getElementById('tyre-section'),
         placement: 'top',
         enter: () => { _tutEnsureWizardStep2(); _tutEspDemoStart(); },

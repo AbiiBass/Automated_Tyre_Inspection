@@ -36,4 +36,7 @@ if defined ISCC (
   echo App built in dist\SMRTFleetInspection\  - test it by running SMRTFleetInspection.exe there.
   echo Inno Setup not found. Install it from https://jrsoftware.org/isdl.php then double-click installer.iss and press Compile.
 )
+rem Put .env.local next to the exe in dist so you can test it straight from there
+rem (the installer places its own copy in the install folder).
+if exist "dist\SMRTFleetInspection" copy /y ".env.local" "dist\SMRTFleetInspection\.env.local" >nul
 pause

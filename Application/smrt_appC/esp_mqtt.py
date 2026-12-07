@@ -6,7 +6,8 @@ and is the same protocol the SMRT Technician Android app uses
 (see EspReceiver.kt there), so a gauge works with BOTH the phone app and the
 web app without any change:
 
-    ESP32  --publish-->  <prefix>/<DEVICE_ID>/measurement   "r1;r2;r3;r4;r5;avg"
+    ESP32  --publish-->  <prefix>/<DEVICE_ID>/measurement   "r1;r2;...;rN;avg"
+                         (any number of readings; the LAST value is the average)
     server --publish-->  <prefix>/<DEVICE_ID>/ack           small JSON reply
 
     e.g.  smrt-2d736b85/ESP_002/measurement   1.10;1.15;1.12;1.08;1.11;1.11

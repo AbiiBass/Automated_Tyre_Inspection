@@ -138,11 +138,15 @@ def find_row(rows, vid):
 # missing either value can't be synced yet - they're counted as "pending" and
 # shown on the Fleet Overview page until staff fill them in on the dashboard.
 #
-# Snapshots are never deleted by the dashboard: clearing or deleting
-# dashboard rows leaves the history intact, which is what keeps long-term
-# trends possible. Only staff on this page remove them ("Delete Selected" for
-# individual plates, "Clear Fleet History" for everything). Removals are
-# remembered in fleet_history_excluded so the sync doesn't re-add them.
+# Fleet Overview is a MIRROR of the dashboard: it only ever shows vehicles that
+# exist on the dashboard right now. Deleting a vehicle on the dashboard (Delete
+# Selected, Clear All Data, a technician deleting their own inspection, or the
+# Android app deleting straight in the database) removes its snapshot here the
+# next time the sync runs, and a vehicle that stops being complete (plate or
+# odometer cleared) drops out too. Staff can ALSO hide vehicles from this page
+# only ("Delete Selected" for individual plates, "Clear Fleet History" for
+# everything); those removals are remembered in fleet_history_excluded so the
+# sync doesn't re-add them while they are still on the dashboard.
 DASHBOARD_SYNC_SOURCE = "dashboard sync"
 
 
@@ -209,7 +213,7 @@ def sync_fleet_from_dashboard():
       missing_plate / missing_odometer - how many are missing each value
       excluded      - complete dashboard vehicles skipped because staff
                       removed them from Fleet Overview
-      added / updated  - what this call changed
+      added / updated / removed  - what this call changed
     Cheap to call on every page load: it only writes when something differs.
     """
     vehicles = db.list_vehicles()
@@ -219,6 +223,7 @@ def sync_fleet_from_dashboard():
     excluded_keys = db.list_fleet_excluded()    # snapshots staff removed on purpose
 
     to_insert, to_update, seen_keys = [], [], set()
+    keep_ids = []       # every dashboard vehicle that belongs in Fleet Overview
     pending_by_type = {vtype: 0 for vtype in VEHICLE_CONFIG}
     pending = missing_plate = missing_odometer = synced = excluded = 0
 
@@ -238,6 +243,7 @@ def sync_fleet_from_dashboard():
         if v["vehicle_type"] not in VEHICLE_CONFIG or not _parse_last_edited(v.get("last_edited", "")):
             continue    # no usable date -> can't place it on a timeline
 
+        keep_ids.append(v["id"])
         snap = _snapshot_from_vehicle(v, synced_at)
         old = existing.get(v["id"])
         key = (snap["vehicle_type"], snap["plate_text"].upper(), snap["snapshot_date"])
@@ -257,9 +263,9 @@ def sync_fleet_from_dashboard():
         elif _snapshot_differs(old, snap):
             to_update.append(snap)
 
-    added = updated = 0
-    if to_insert or to_update:
-        added, updated, _conflicts = db.sync_fleet_history(to_insert, to_update)
+    # Always runs (even with nothing to add): it is also what removes the
+    # snapshots of vehicles that were deleted from the dashboard.
+    added, updated, _conflicts, removed = db.sync_fleet_history(to_insert, to_update, keep_ids)
 
     return {
         "synced": synced,
@@ -270,6 +276,7 @@ def sync_fleet_from_dashboard():
         "excluded": excluded,
         "added": added,
         "updated": updated,
+        "removed": removed,     # snapshots dropped because their vehicle left the dashboard
     }
 
 
@@ -637,9 +644,10 @@ def technician_config():
 def _clean_tyre_readings(raw, tyres, vehicle_type):
     """Validate the ESP32 readings a technician's page sends back on save.
 
-    Keeps a tyre's readings ONLY when they are a list of exactly six finite
-    numbers (5 readings + average), the tyre code belongs to this vehicle
-    type, and the 6th value matches the average that is saved in `tyres`
+    Keeps a tyre's readings ONLY when they are a list of finite numbers (any
+    number of readings followed by the average, so 2 to ESP_MAX_VALUES values),
+    the tyre code belongs to this vehicle type, and the LAST value matches the
+    average that is saved in `tyres`
     (so a stale/edited field can never carry mismatched ESP data).
     """
     valid_codes = {
@@ -651,7 +659,8 @@ def _clean_tyre_readings(raw, tyres, vehicle_type):
     if not isinstance(raw, dict):
         return out
     for code, vals in raw.items():
-        if code not in valid_codes or not isinstance(vals, (list, tuple)) or len(vals) != 6:
+        if (code not in valid_codes or not isinstance(vals, (list, tuple))
+                or not (ESP_MIN_VALUES <= len(vals) <= ESP_MAX_VALUES)):
             continue
         try:
             nums = [float(v) for v in vals]
@@ -663,7 +672,7 @@ def _clean_tyre_readings(raw, tyres, vehicle_type):
             saved = float(tyres.get(code))
         except (TypeError, ValueError):
             continue
-        if abs(saved - nums[5]) > 0.006:
+        if abs(saved - nums[-1]) > 0.006:
             continue  # field was changed by hand after the ESP reading
         out[code] = nums
     return out
@@ -795,10 +804,11 @@ def technician_delete(vid):
 # Flow:
 #   1. A technician taps a tyre field  ->  the page calls /technician/esp/arm
 #      and starts polling /technician/esp/poll ("listening" state).
-#   2. The ESP32 POSTs "r1;r2;r3;r4;r5;avg" to /api/esp/measurement.
+#   2. The ESP32 POSTs "r1;r2;...;rN;avg" (any number of readings, the LAST
+#      value is the average) to /api/esp/measurement.
 #   3. The server hands that message to the technician whose field was armed
 #      most recently; the page shows only the average (6th value) but sends
-#      all six back on save (stored in tyre_readings_json).
+#      all the values back on save (stored in tyre_readings_json).
 #   4. The box KEEPS listening (even after it received a value) until the
 #      technician types, taps another tyre, taps away from a box that already
 #      holds an ESP32 value, or closes the wizard. A newer message replaces
@@ -812,6 +822,10 @@ ESP_API_KEY = os.environ.get("ESP_API_KEY", "local-test-key")
 # the slot is dropped after this many seconds without a poll.
 ESP_IDLE_TIMEOUT_SECONDS = 120
 ESP_MAX_TREAD_MM = 30.0            # same ceiling as the number input
+# A gauge message is  r1;r2;...;rN;avg  - ANY number of readings, and the LAST
+# value is always the average. At least one reading + the average is needed.
+ESP_MIN_VALUES = 2
+ESP_MAX_VALUES = 100               # sanity cap (readings + average)
 
 # The physical gauges. A technician picks one on the home page; each ESP32
 # sends its own DEVICE_ID with every measurement ("device_id" in the JSON).
@@ -864,13 +878,21 @@ def _esp_extract_message():
 
 
 def parse_esp_message(text):
-    """'1.1;1.2;1.3;1.2;1.1;1.18' -> six floats, or raises ValueError."""
+    """'1.1;1.2;1.3;1.2;1.1;1.18' -> [1.1, 1.2, 1.3, 1.2, 1.1, 1.18], or raises ValueError.
+
+    Any number of readings is fine; the LAST value is the average. At least
+    two values are needed (one reading + the average)."""
     if text is None:
         raise ValueError("Empty message.")
     cleaned = text.strip().strip('"\'').strip().rstrip(";").strip()
     parts = [p.strip() for p in cleaned.split(";")]
-    if len(parts) != 6:
-        raise ValueError(f"Expected 6 values separated by ';' but got {len(parts)}.")
+    if len(parts) < ESP_MIN_VALUES:
+        raise ValueError(
+            f"Expected at least {ESP_MIN_VALUES} values separated by ';' "
+            f"(the readings, then the average) but got {len(parts)}."
+        )
+    if len(parts) > ESP_MAX_VALUES:
+        raise ValueError(f"Too many values ({len(parts)}): the most allowed is {ESP_MAX_VALUES}.")
     values = []
     for p in parts:
         try:
@@ -947,7 +969,7 @@ def esp_measurement():
         slot["seq"] += 1
         slot["received_at"] = now
         tyre = slot["tyre"]
-    return jsonify({"success": True, "tyre": tyre, "average": values[5], "device": device})
+    return jsonify({"success": True, "tyre": tyre, "average": values[-1], "readings": len(values) - 1, "device": device})
 
 
 @app.route("/technician/esp/arm", methods=["POST"])
@@ -1033,7 +1055,7 @@ def staff_home():
 
     for r in rows:
         r["tyres"] = json.loads(r.get("tyres_json") or "{}")
-        # ESP32-measured tyres carry [r1..r5, avg]; manual ones are absent.
+        # ESP32-measured tyres carry [r1..rN, avg] (any N, last = average); manual ones are absent.
         r["tyre_readings"] = json.loads(r.get("tyre_readings_json") or "{}")
 
     return render_template(

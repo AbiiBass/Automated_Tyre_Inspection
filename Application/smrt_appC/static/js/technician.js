@@ -8,7 +8,7 @@ let plateImageData = null;
 let odometerImageData = null;
 let editingId = null;
 let tyreValues = {};
-let tyreReadings = {};   // ESP32 only: { FL: [r1..r5, avg] }  (manual tyres have no entry)
+let tyreReadings = {};   // ESP32 only: { FL: [r1..rN, avg] } any N, last = average  (manual tyres have no entry)
 let espPendingCode = null; // a field that has asked the server to listen but hasn't heard back yet
 let espListen = null;    // { token, code, timer } while a field is waiting for the ESP32
 let routeType = 'feeder';
@@ -150,24 +150,14 @@ function buildTyreUI(type) {
 
     const leftGroup = document.createElement('div');
     leftGroup.className = 'side-group';
-    rowCfg.left.forEach(t => {
-      const dot = document.createElement('div');
-      dot.className = 'tyre-dot';
-      dot.id = `dot-${t.code}`;
-      leftGroup.appendChild(dot);
-    });
+    rowCfg.left.forEach(t => leftGroup.appendChild(makeTyreDot(t)));
 
     const chassisBody = document.createElement('div');
     chassisBody.className = 'chassis-body';
 
     const rightGroup = document.createElement('div');
     rightGroup.className = 'side-group';
-    rowCfg.right.forEach(t => {
-      const dot = document.createElement('div');
-      dot.className = 'tyre-dot';
-      dot.id = `dot-${t.code}`;
-      rightGroup.appendChild(dot);
-    });
+    rowCfg.right.forEach(t => rightGroup.appendChild(makeTyreDot(t)));
 
     chassisRow.appendChild(leftGroup);
     chassisRow.appendChild(chassisBody);
@@ -198,6 +188,31 @@ function buildTyreUI(type) {
     rowGroup.appendChild(cols);
     inputs.appendChild(rowGroup);
   });
+}
+
+/* A tyre in the diagram. Tapping it is the same as tapping that tyre's text box: the box gets
+   focus (so the matching tyre lights up and the page starts listening for the gauge). */
+function makeTyreDot(t) {
+  const dot = document.createElement('div');
+  dot.className = 'tyre-dot';
+  dot.id = `dot-${t.code}`;
+  dot.setAttribute('role', 'button');
+  dot.setAttribute('aria-label', `Select the ${t.label} tyre`);
+  dot.title = t.label;
+  dot.tabIndex = 0;
+  dot.addEventListener('click', () => focusTyreField(t.code));
+  dot.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focusTyreField(t.code); }
+  });
+  return dot;
+}
+
+function focusTyreField(code) {
+  const input = document.getElementById(`input-${code}`);
+  if (!input) return;
+  highlightTyre(code);                    // (a box that is already focused fires no new focus event)
+  input.focus();                          // -> the box's own focus handler starts listening
+  if (input.scrollIntoView) input.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 function buildTyreField(tyre) {
@@ -233,8 +248,9 @@ function buildTyreField(tyre) {
   // doesn't cancel a measurement you're about to take.)
   input.addEventListener('blur', () => {
     const st = document.getElementById(`esp-status-${tyre.code}`);
-    if (st && st.classList.contains('nodevice')) setEspStatus(tyre.code, tyreReadings[tyre.code] ? 'received' : 'none');
-    if (espListen && espListen.code === tyre.code && tyreReadings[tyre.code]) {
+    if (st && st.classList.contains('nodevice')) setEspStatus(tyre.code, idleEspState(tyre.code));
+    // Leaving a box that already holds a value (from the gauge OR typed by hand) ends the listening.
+    if (espListen && espListen.code === tyre.code && (tyreReadings[tyre.code] || hasManualValue(tyre.code))) {
       stopEspListening(true);
     }
   });
@@ -243,7 +259,7 @@ function buildTyreField(tyre) {
     // Typing by hand turns this tyre back into a plain manual entry.
     delete tyreReadings[tyre.code];
     if (espListen && espListen.code === tyre.code) stopEspListening(true);
-    setEspStatus(tyre.code, 'none');
+    setEspStatus(tyre.code, idleEspState(tyre.code));      // typed value -> "Manually Added"; emptied box -> nothing
   });
 
   const unit = document.createElement('span');
@@ -260,14 +276,33 @@ function buildTyreField(tyre) {
   field.appendChild(wrap);
   field.appendChild(status);
 
-  if (tyreReadings[tyre.code]) setEspStatus(tyre.code, 'received');
+  // Edit mode: show what each box already holds (the element isn't in the page yet, so draw into it directly).
+  const initial = idleEspState(tyre.code);
+  if (initial !== 'none') renderEspStatus(status, tyre.code, initial);
   return field;
 }
 
 /* ---------------------------- ESP32 listening ---------------------------- */
+/* What a tyre box says when it is NOT waiting for the gauge:
+     received  - the value came from the gauge (green  "Received")
+     manual    - the value was typed by hand        (orange "Manually Added")
+     none      - the box is empty */
+function hasManualValue(code) {
+  const v = tyreValues[code];
+  return !tyreReadings[code] && v !== undefined && v !== null && String(v).trim() !== '' && !isNaN(parseFloat(v));
+}
+function idleEspState(code) {
+  if (tyreReadings[code]) return 'received';
+  return hasManualValue(code) ? 'manual' : 'none';
+}
+
 function setEspStatus(code, state) {
   const el = document.getElementById(`esp-status-${code}`);
   if (!el) return;
+  renderEspStatus(el, code, state);
+}
+
+function renderEspStatus(el, code, state) {
   el.className = 'esp-status' + (state === 'none' ? '' : ` show ${state}`);
   if (state === 'listening') {
     el.innerHTML = '<span class="esp-pulse"></span> Listening for ' + (deviceLabel(currentDevice) || 'ESP32') + '… measure now';
@@ -275,8 +310,12 @@ function setEspStatus(code, state) {
     el.innerHTML = '<i class="fa fa-exclamation-circle" aria-hidden="true"></i> No device selected \u2014 choose one on the home page, or type the value';
   } else if (state === 'received') {
     const live = espListen && espListen.code === code;
-    el.innerHTML = '<i class="fa fa-microchip" aria-hidden="true"></i> ESP32 average of 5 readings' +
+    const n = Math.max(0, ((tyreReadings[code] || []).length) - 1);      // everything before the average
+    el.innerHTML = '<i class="fa fa-check" aria-hidden="true"></i> <strong>Received</strong>' +
+      (n ? ' <span class="esp-detail">\u00B7 average of ' + n + (n === 1 ? ' reading' : ' readings') + '</span>' : '') +
       (live ? ' <span class="esp-live"><span class="esp-pulse"></span> listening for a new one</span>' : '');
+  } else if (state === 'manual') {
+    el.innerHTML = '<i class="fa fa-check" aria-hidden="true"></i> <strong>Manually Added</strong>';
   } else {
     el.innerHTML = '';
   }
@@ -326,7 +365,7 @@ async function startEspListening(code) {
   } catch (err) {
     if (espPendingCode === code) {
       espPendingCode = null;
-      setEspStatus(code, tyreReadings[code] ? 'received' : 'none');   // manual typing still works
+      setEspStatus(code, idleEspState(code));   // manual typing still works
     }
   }
 }
@@ -344,7 +383,7 @@ async function pollEsp() {
       applyEspResult(code, data.values);
     } else if (data.status === 'expired') {
       stopEspListening(false);
-      setEspStatus(code, tyreReadings[code] ? 'received' : 'none');
+      setEspStatus(code, idleEspState(code));
     }
   } catch (err) { /* transient network error - keep listening */ }
 }
@@ -353,14 +392,14 @@ function stopEspListening(tellServer) {
   if (espPendingCode) {
     const pc = espPendingCode;
     espPendingCode = null;
-    if (tellServer) setEspStatus(pc, tyreReadings[pc] ? 'received' : 'none');
+    if (tellServer) setEspStatus(pc, idleEspState(pc));
   }
   if (!espListen) return;
   clearInterval(espListen.timer);
   const { token, code } = espListen;
   espListen = null;
   if (tellServer) {
-    setEspStatus(code, tyreReadings[code] ? 'received' : 'none');
+    setEspStatus(code, idleEspState(code));
     fetch('/technician/esp/disarm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -370,10 +409,12 @@ function stopEspListening(tellServer) {
 }
 
 function applyEspResult(code, values) {
-  if (!Array.isArray(values) || values.length !== 6) return;
-  const avg = parseFloat(parseFloat(values[5]).toFixed(2));
+  // Any number of readings; the LAST value is the average (at least one reading + the average).
+  if (!Array.isArray(values) || values.length < 2) return;
+  const avg = parseFloat(parseFloat(values[values.length - 1]).toFixed(2));
+  if (!isFinite(avg)) return;
   const replaced = !!tyreReadings[code];
-  tyreReadings[code] = values.map(Number);   // all six are kept and saved (replaces any older set)
+  tyreReadings[code] = values.map(Number);   // every value is kept and saved (replaces any older set)
   tyreValues[code] = avg;                    // only the average is shown
   const input = document.getElementById(`input-${code}`);
   if (input) input.value = avg.toFixed(2);
@@ -516,10 +557,59 @@ function validateBeforeSubmit() {
   return true;
 }
 
+/* Tyres of the vehicle being edited whose value was typed by hand (not received from the gauge). */
+function manualTyres() {
+  const out = [];
+  if (!selectedType) return out;
+  CFG[selectedType].rows.forEach(rowCfg => {
+    [...rowCfg.left, ...rowCfg.right].forEach(t => {
+      if (hasManualValue(t.code)) out.push({ code: t.code, label: t.label, value: tyreValues[t.code] });
+    });
+  });
+  return out;
+}
+
 async function submitInspection() {
   stopEspListening(true);
   if (!validateBeforeSubmit()) return;
 
+  // Some values typed by hand? Ask before saving.
+  const manual = manualTyres();
+  if (manual.length) { openManualConfirm(manual); return; }
+  await saveInspection();
+}
+
+function openManualConfirm(list) {
+  const box = document.getElementById('manual-confirm-list');
+  box.innerHTML = '';
+  list.forEach(t => {
+    const chip = document.createElement('span');
+    chip.className = 'manual-chip';
+    chip.textContent = `${t.label}: ${parseFloat(t.value).toFixed(2)} mm`;
+    box.appendChild(chip);
+  });
+  document.getElementById('manual-confirm-overlay').classList.add('open');
+  const cancel = document.getElementById('manual-cancel-btn');
+  if (cancel) cancel.focus();
+}
+
+function closeManualConfirm() {
+  document.getElementById('manual-confirm-overlay').classList.remove('open');
+}
+
+async function confirmManualSubmit() {
+  closeManualConfirm();
+  await saveInspection();
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const ov = document.getElementById('manual-confirm-overlay');
+    if (ov && ov.classList.contains('open')) closeManualConfirm();
+  }
+});
+
+async function saveInspection() {
   const cleanedTyres = {};
   Object.keys(tyreValues).forEach(code => {
     cleanedTyres[code] = parseFloat(parseFloat(tyreValues[code]).toFixed(2));
@@ -532,7 +622,7 @@ async function submitInspection() {
     odometer_image: odometerImageData,
     route_type: routeType,
     tyres: cleanedTyres,
-    tyre_readings: tyreReadings   // ESP32 tyres only: [r1..r5, avg]; server re-checks
+    tyre_readings: tyreReadings   // ESP32 tyres only: [r1..rN, avg]; server re-checks
   };
 
   const btn = document.getElementById('complete-btn');

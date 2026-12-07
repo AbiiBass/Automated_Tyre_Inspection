@@ -8,7 +8,7 @@ let plateImageData = null;
 let odometerImageData = null;
 let editingId = null;
 let tyreValues = {};
-let tyreReadings = {};   // ESP32 only: { FL: [r1..r5, avg] }  (manual tyres have no entry)
+let tyreReadings = {};   // ESP32 only: { FL: [r1..rN, avg] } any N, last = average  (manual tyres have no entry)
 let espPendingCode = null; // a field that has asked the server to listen but hasn't heard back yet
 let espListen = null;    // { token, code, timer } while a field is waiting for the ESP32
 let routeType = 'feeder';
@@ -275,7 +275,9 @@ function setEspStatus(code, state) {
     el.innerHTML = '<i class="fa fa-exclamation-circle" aria-hidden="true"></i> No device selected \u2014 choose one on the home page, or type the value';
   } else if (state === 'received') {
     const live = espListen && espListen.code === code;
-    el.innerHTML = '<i class="fa fa-microchip" aria-hidden="true"></i> ESP32 average of 5 readings' +
+    const n = Math.max(0, ((tyreReadings[code] || []).length) - 1);   // everything before the average
+    el.innerHTML = '<i class="fa fa-microchip" aria-hidden="true"></i> ESP32 average of ' +
+      n + (n === 1 ? ' reading' : ' readings') +
       (live ? ' <span class="esp-live"><span class="esp-pulse"></span> listening for a new one</span>' : '');
   } else {
     el.innerHTML = '';
@@ -370,10 +372,12 @@ function stopEspListening(tellServer) {
 }
 
 function applyEspResult(code, values) {
-  if (!Array.isArray(values) || values.length !== 6) return;
-  const avg = parseFloat(parseFloat(values[5]).toFixed(2));
+  // Any number of readings; the LAST value is the average.
+  if (!Array.isArray(values) || values.length < 2) return;
+  const avg = parseFloat(parseFloat(values[values.length - 1]).toFixed(2));
+  if (!isFinite(avg)) return;
   const replaced = !!tyreReadings[code];
-  tyreReadings[code] = values.map(Number);   // all six are kept and saved (replaces any older set)
+  tyreReadings[code] = values.map(Number);   // every value is kept and saved (replaces any older set)
   tyreValues[code] = avg;                    // only the average is shown
   const input = document.getElementById(`input-${code}`);
   if (input) input.value = avg.toFixed(2);
@@ -532,7 +536,7 @@ async function submitInspection() {
     odometer_image: odometerImageData,
     route_type: routeType,
     tyres: cleanedTyres,
-    tyre_readings: tyreReadings   // ESP32 tyres only: [r1..r5, avg]; server re-checks
+    tyre_readings: tyreReadings   // ESP32 tyres only: [r1..rN, avg]; server re-checks
   };
 
   const btn = document.getElementById('complete-btn');

@@ -19,6 +19,7 @@
   --hairline: #E7E1D6;
   --grey-text: #5B5348;
   --success: #2E7D4F;
+  --manual: #BD5600;          /* orange: values typed by hand */
   --danger: #C8102E;
 
   --radius-sm: 8px;
@@ -180,6 +181,12 @@ button { font-family: inherit; cursor: pointer; }
 
 .password-wrap input {
   padding-right: 48px;
+}
+/* Edge / WebView2 (the desktop app's window) draws its OWN "reveal password" eye inside every
+   password box. These boxes already have our own eye button, so hide the browser's duplicate. */
+.password-wrap input::-ms-reveal,
+.password-wrap input::-ms-clear {
+  display: none;
 }
 
 .toggle-password {
@@ -1002,6 +1009,16 @@ button { font-family: inherit; cursor: pointer; }
 .modal-footer .btn { flex: 1; }
 
 .danger-sheet { max-width: 460px; }
+/* "Values added manually" confirmation: orange, and above the Add Vehicle wizard (z-index 100) */
+.confirm-overlay { z-index: 130; }
+.warn-header { background: var(--manual) !important; }
+.warn-header .fa { margin-right: 8px; }
+.warn-sheet .danger-text strong { color: var(--manual); }
+.manual-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.manual-chip {
+  background: #FFF1E3; color: var(--manual); border: 1px solid #E8B27D;
+  border-radius: 999px; padding: 4px 12px; font-size: 13px; font-weight: 700;
+}
 .danger-header { background: var(--red) !important; }
 .danger-header .fa { margin-right: 8px; }
 
@@ -1365,6 +1382,10 @@ button { font-family: inherit; cursor: pointer; }
   box-shadow: 0 0 0 4px rgba(169,119,44,0.35);
 }
 .tyre-dot.filled { background: #7a8a6c; border-color: #93a683; }
+/* The tyres in the diagram are buttons: tapping one selects that tyre's text box. */
+.tyre-diagram .tyre-dot { cursor: pointer; }
+.tyre-diagram .tyre-dot:hover { filter: brightness(1.3); transform: translateY(-1px); }
+.tyre-diagram .tyre-dot:focus-visible { outline: 2px solid var(--gold-light); outline-offset: 2px; }
 .tyre-dot.filled.active { background: var(--gold); }
 
 .tyre-inputs { flex: 1; min-width: 220px; }
@@ -2334,6 +2355,10 @@ button { font-family: inherit; cursor: pointer; }
 .tyre-field .esp-status.show { display: flex; align-items: center; gap: 6px; }
 .tyre-field .esp-status.listening { color: var(--gold-deep); }
 .tyre-field .esp-status.received { color: var(--success); }
+.tyre-field .esp-status.manual { color: var(--manual); }
+.tyre-field .esp-status strong { font-weight: 800; }
+.tyre-field .esp-status .esp-detail { font-weight: 500; opacity: 0.85; }
+.tyre-field:has(.esp-status.manual) input { border-color: #E8B27D; background: #FFF8F1; }
 .tyre-field:has(.esp-status.listening) input { border-color: var(--gold); background: #FFFCF5; }
 .tyre-field:has(.esp-status.received) input { border-color: #9CC5AC; background: #F4FAF6; }
 .esp-pulse {

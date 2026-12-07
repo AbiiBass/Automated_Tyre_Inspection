@@ -202,6 +202,25 @@
     </div>
   </div>
 
+  <!-- =============== MANUAL VALUES CONFIRMATION =============== -->
+  <div class="modal-overlay confirm-overlay" id="manual-confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="manual-confirm-title">
+    <div class="modal-sheet danger-sheet warn-sheet">
+      <div class="modal-header warn-header">
+        <h3 id="manual-confirm-title"><i class="fa fa-exclamation-triangle" aria-hidden="true"></i> Values added manually</h3>
+        <button class="modal-close" onclick="closeManualConfirm()" aria-label="Cancel">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="danger-text">Some tyre values were <strong>typed in by hand</strong> instead of being received from the ESP32 gauge:</p>
+        <div class="manual-list" id="manual-confirm-list"></div>
+        <p class="danger-text">Are you sure you want to continue?</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="manual-cancel-btn" onclick="closeManualConfirm()">Cancel</button>
+        <button class="btn btn-primary" id="manual-confirm-btn" onclick="confirmManualSubmit()">Confirm</button>
+      </div>
+    </div>
+  </div>
+
   <!-- =============== CAMERA MODAL =============== -->
   <div class="camera-modal" id="camera-modal">
     <div class="camera-stage">
@@ -280,7 +299,7 @@
       const input = document.getElementById('input-FL');
       if (input) {
         input.value = (tyreValues['FL'] !== undefined) ? tyreValues['FL'] : '';
-        setEspStatus('FL', (tyreReadings && tyreReadings['FL']) ? 'received' : 'none');
+        setEspStatus('FL', idleEspState('FL'));
       }
       document.querySelectorAll('#tyre-diagram .tyre-dot').forEach(d => d.classList.remove('active'));
     }
@@ -365,7 +384,7 @@
       },
       {
         title: "Enter Tyre Tread Depths",
-        text: "Tap into any tyre's box — watch the matching tyre light up gold on the diagram, like it's doing now. That's how you always know which tyre you're measuring. You can <strong>type</strong> the depth in millimetres (up to 2 decimal places) or <strong>measure it with the ESP32 gauge</strong> — the next two steps show both.",
+        text: "Tap into any tyre's box — watch the matching tyre light up gold on the diagram, like it's doing now. That's how you always know which tyre you're measuring. You can also <strong>tap a tyre on the diagram</strong> to jump straight to its box. Then <strong>type</strong> the depth in millimetres (up to 2 decimal places) or <strong>measure it with the ESP32 gauge</strong> — the next two steps show both.",
         target: () => document.getElementById('tyre-section'),
         placement: 'top',
         enter: () => {
@@ -387,7 +406,7 @@
       },
       {
         title: "Measure with the ESP32 Gauge",
-        text: "Instead of typing, just <strong>tap the tyre's box</strong> and measure with the ESP32 gauge. The box shows <strong>“Listening for ESP32…”</strong> with a pulsing dot; when the gauge sends its 5 readings, the box fills in by itself with the <strong>average</strong> and turns green — like the first box is doing now. Only the average is shown here, but all 5 readings are saved for the staff team. (It listens to the device you chose on the home screen.) <strong>The box keeps listening while you stay in it</strong>: measure again and the new reading <strong>replaces</strong> the old one. Tap away (or tap another tyre) when you're happy with the value.",
+        text: "Instead of typing, just <strong>tap the tyre's box</strong> and measure with the ESP32 gauge. The box shows <strong>“Listening for ESP32…”</strong> with a pulsing dot; when the gauge sends its readings (it can send any number of them, the last one is the average), the box fills in by itself with the <strong>average</strong> and shows a green <strong>✔ Received</strong> — like the first box is doing now. Only the average is shown here, but every reading is saved for the staff team. (It listens to the device you chose on the home screen.) <strong>The box keeps listening while you stay in it</strong>: measure again and the new reading <strong>replaces</strong> the old one. Tap away (or tap another tyre) when you're happy with the value.",
         target: () => document.getElementById('tyre-section'),
         placement: 'top',
         enter: () => { _tutEnsureWizardStep2(); _tutEspDemoStart(); },
@@ -395,7 +414,7 @@
       },
       {
         title: "Typing Still Works",
-        text: "No gauge, or it isn't connecting? Just type the depth yourself. The moment you type in a box, it stops listening and the entry is saved as a <strong>manual</strong> value (one number, no 5-reading spread). Editing an ESP32 value by hand does the same — it becomes a manual entry. Each tyre is independent, so you can mix both methods on the same vehicle.",
+        text: "No gauge, or it isn't connecting? Just type the depth yourself. The moment you type in a box, it stops listening and the entry is saved as a <strong>manual</strong> value (one number, no spread of readings) and tagged with an orange <strong>✔ Manually Added</strong>. Editing an ESP32 value by hand does the same — it becomes a manual entry. Each tyre is independent, so you can mix both methods on the same vehicle. When you tap <strong>Complete</strong>, you'll be asked to confirm if any values were added manually.",
         target: () => document.getElementById('tyre-section'),
         placement: 'top',
         enter: _tutEnsureWizardStep2

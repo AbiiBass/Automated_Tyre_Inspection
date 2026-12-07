@@ -1,7 +1,10 @@
 package com.smrt.technician.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -89,6 +92,8 @@ fun WizardScreen(
     onTyreBlur: (String) -> Unit,
     onTyreInput: (String, String) -> Unit,
     onComplete: () -> Unit,
+    onConfirmManual: () -> Unit,
+    onCancelManual: () -> Unit,
 ) {
     val tutorial = LocalTutorialRegistry.current
     BackHandler(enabled = !tutorial.active, onBack = onClose)
@@ -172,6 +177,23 @@ fun WizardScreen(
                 }
             }
         }
+    }
+
+    if (w.confirmManual) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = onCancelManual,
+            text = { Text("Some tyres are manually added, are you sure to continue?") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = onConfirmManual) {
+                    Text("Continue", color = Red, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = onCancelManual) {
+                    Text("Cancel", color = GreyText)
+                }
+            },
+        )
     }
 }
 
@@ -277,7 +299,7 @@ private fun StepTwo(
     Column(Modifier.tutorialTarget("tyre-section")) {
         SectionTitle(if (showRoute) "4" else "3", "Tyre Tread Depth (mm)")
         Spacer(Modifier.height(12.dp))
-        TyreDiagram(type, w)
+        TyreDiagram(type, w) { w.focusRequest = it }
         Spacer(Modifier.height(16.dp))
         Column(Modifier.tutorialTarget("tyre-inputs")) {
             type.rows.forEach { row ->
@@ -354,7 +376,7 @@ private fun CaptureBox(photo: Photo?, plateRatio: Boolean, label: String, btnId:
 // --------------------------------------------------------------------- tyre diagram
 
 @Composable
-private fun TyreDiagram(type: VehicleType, w: WizardState) {
+private fun TyreDiagram(type: VehicleType, w: WizardState, onTap: (String) -> Unit) {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(
             Modifier
@@ -370,14 +392,14 @@ private fun TyreDiagram(type: VehicleType, w: WizardState) {
                 Spacer(Modifier.height(4.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        row.left.forEach { TyreDot(it.code, w) }
+                        row.left.forEach { TyreDot(it.code, w, onTap) }
                     }
                     Box(
                         Modifier.weight(1f).height(40.dp).padding(horizontal = 8.dp, vertical = 2.dp)
                             .clip(RoundedCornerShape(6.dp)).background(Color(0xFF3A3129)),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        row.right.forEach { TyreDot(it.code, w) }
+                        row.right.forEach { TyreDot(it.code, w, onTap) }
                     }
                 }
                 if (i < type.rows.lastIndex) Spacer(Modifier.height(10.dp))
@@ -387,7 +409,7 @@ private fun TyreDiagram(type: VehicleType, w: WizardState) {
 }
 
 @Composable
-private fun TyreDot(code: String, w: WizardState) {
+private fun TyreDot(code: String, w: WizardState, onTap: (String) -> Unit) {
     val active = w.activeTyre == code
     val filled = w.tyreValues[code]?.toDoubleOrNull() != null
     val bg = when {
@@ -406,12 +428,14 @@ private fun TyreDot(code: String, w: WizardState) {
             .size(width = 26.dp, height = 40.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(bg)
-            .border(2.dp, border, RoundedCornerShape(6.dp)),
+            .border(2.dp, border, RoundedCornerShape(6.dp))
+            .clickable { onTap(code) },
     )
 }
 
 // --------------------------------------------------------------------- tyre input
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TyreField(
     tyre: Tyre,
@@ -423,13 +447,16 @@ private fun TyreField(
     targetId: String? = null,
 ) {
     val code = tyre.code
-    val status = w.espStatus[code]
+    val hasValue = w.tyreValues[code]?.toDoubleOrNull() != null
+    val status = w.espStatus[code] ?: if (hasValue && w.tyreReadings[code] == null) "manual" else null
     val requester = remember { FocusRequester() }
     var hadFocus by remember { mutableStateOf(false) }
 
     // Validation failure asks us to focus the first empty box.
+    val bringIntoView = remember { BringIntoViewRequester() }
     LaunchedEffect(w.focusRequest) {
         if (w.focusRequest == code) {
+            runCatching { bringIntoView.bringIntoView() }
             runCatching { requester.requestFocus() }
             w.focusRequest = null
         }
@@ -446,7 +473,7 @@ private fun TyreField(
         else -> Color.White
     }
 
-    Column(if (targetId != null) Modifier.tutorialTarget(targetId) else Modifier) {
+    Column((if (targetId != null) Modifier.tutorialTarget(targetId) else Modifier).bringIntoViewRequester(bringIntoView)) {
         Text(tyre.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = InkSoft)
         Spacer(Modifier.height(4.dp))
         OutlinedTextField(
@@ -473,7 +500,7 @@ private fun TyreField(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
             shape = RoundedCornerShape(10.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = if (status == null) Red else borderColor,
+                focusedBorderColor = if (status == null || status == "manual") Red else borderColor,
                 unfocusedBorderColor = borderColor,
                 cursorColor = Red,
                 focusedContainerColor = container,
@@ -497,6 +524,15 @@ private fun TyreField(
                     "No device selected",
                     fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = RedDark,
                     maxLines = 1,
+                )
+            }
+            "manual" -> StatusLine(Orange) {
+                Icon(Icons.Filled.Check, null, tint = Orange, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Manually Added",
+                    fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = Orange,
+                    maxLines = 1, softWrap = false,
                 )
             }
             "received" -> StatusLine(Success) {

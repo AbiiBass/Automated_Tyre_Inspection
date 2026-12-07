@@ -172,7 +172,7 @@ private val STEPS = listOf(
     ),
     TutStep(
         title = "Enter Tyre Tread Depths",
-        text = "Tap into any tyre's box \u2014 watch the matching tyre light up gold on the diagram, like it's doing " +
+        text = "Tap into any tyre's box \u2014 or tap a tyre on the diagram to jump to its box \u2014 and watch the matching tyre light up gold, like it's doing " +
             "now. That's how you always know which tyre you're measuring. You can <b>type</b> the depth in millimetres " +
             "(up to 2 decimal places) or <b>measure it with the ESP32 gauge</b> \u2014 the next two steps show both.",
         target = "tyre-diagram", scroller = "wizard", placement = Placement.BOTTOM,
@@ -182,9 +182,9 @@ private val STEPS = listOf(
     TutStep(
         title = "Measure with the ESP32 Gauge",
         text = "Instead of typing, just <b>tap the tyre's box</b> and measure with the ESP32 gauge. The box shows " +
-            "<b>\u201CListening\u2026\u201D</b> with a pulsing dot; when the gauge sends its 5 readings, the box " +
+            "<b>\u201CListening\u2026\u201D</b> with a pulsing dot; when the gauge sends its readings, the box " +
             "fills in by itself with the <b>average</b> and turns green \u2014 like the first box is doing now. Only the " +
-            "average is shown here, but all 5 readings are saved for the staff team. (It listens to the device you " +
+            "average is shown here, but every reading is saved for the staff team. (It listens to the device you " +
             "chose on the home screen.) <b>The box keeps listening while you stay in it</b>: measure again and the new " +
             "reading <b>replaces</b> the old one. Tap away (or tap another tyre) when you're happy with the value.",
         target = "tyre-first-box", scroller = "wizard", placement = Placement.BOTTOM,

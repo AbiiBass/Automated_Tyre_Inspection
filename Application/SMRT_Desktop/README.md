@@ -594,14 +594,14 @@ behind afterward (no open context menus, no leftover selection mode, no
 checked boxes, no modal left open).
 
 
-## ESP32 tyre gauge (5 readings + average per tyre)
+## ESP32 tyre gauge (any number of readings + the average per tyre)
 
 Tyres can now be recorded two ways, per tyre, on the same vehicle:
 
 | Method | What is stored |
 |---|---|
 | Typed by hand | One value in `tyres_json` (exactly as before). No entry in `tyre_readings_json`. |
-| ESP32 gauge | The **average** in `tyres_json` (so the spreadsheet export, Fleet Overview, chips and flags keep working unchanged) **plus** all six numbers in the new `tyre_readings_json` column: `{"FL": [r1, r2, r3, r4, r5, avg]}`. |
+| ESP32 gauge | The **average** in `tyres_json` (so the spreadsheet export, Fleet Overview, chips and flags keep working unchanged) **plus** every value in the `tyre_readings_json` column: `{"FL": [r1, r2, ... rN, avg]}`. N can be **any number** (at least 1 reading + the average, at most 99); the **last value is always the average**. |
 
 Old rows that predate the column load fine (they are simply "manual").
 
@@ -625,8 +625,8 @@ To add or rename devices edit `ESP_DEVICES` in `app.py`.
 1. Technician taps a tyre box. The page calls `POST /technician/esp/arm`
    and shows a pulsing **"Listening for ESP32…"** under that box.
 2. The ESP32 sends `POST /api/esp/measurement` with JSON
-   `{"device_id": "ESP_002", "value": "r1;r2;r3;r4;r5;avg"}` (six floats
-   separated by `;`).
+   `{"device_id": "ESP_002", "value": "r1;r2;...;rN;avg"}` (any number of floats
+   separated by `;`; at least two, and the **last one is the average**).
 3. The server gives the message to the technician who selected that device
    (if several technicians selected the same device, the one who tapped a box
    most recently).
@@ -654,7 +654,7 @@ To add or rename devices edit `ESP_DEVICES` in `app.py`.
 - **Body:** raw text (`1.1;1.2;1.3;1.2;1.1;1.18`), a JSON string, or JSON/form
   with a `data` / `message` / `values` / `measurement` / `payload` field.
   A trailing `;` is tolerated.
-- **Responses:** `200` accepted · `400` not exactly six numbers, or a value
+- **Responses:** `200` accepted · `400` fewer than two numbers (one reading + the average is the minimum), more than 100, or a value
   outside 0-30 mm or unknown device · `401` bad key · `409` nobody has
   selected that device and is listening (select it, tap a tyre box, then send
   again).
@@ -675,10 +675,10 @@ In an expanded card, every ESP32-measured tyre shows a range bar:
   both ends of the line are checkpoints, and nothing extends beyond them.
 - Each **gold point** is a reading. Readings with the **same value share one
   point**, with a ×2 / ×3… badge; clicking it names which readings they are
-  (e.g. "Readings 3, 4 and 5: 12.00 mm"). If all five readings are identical
+  (e.g. "Readings 3, 4 and 5: 12.00 mm"). If all the readings are identical
   there is a single point and no line.
 - The **red diamond** above the line is the average (it never covers a point).
-- **Every individual reading is also listed as a chip** (R1 … R5) under the
+- **Every individual reading is also listed as a chip** (R1 … RN, however many the gauge sent) under the
   bar. Hovering a chip lights up its point; clicking a chip or a point shows
   the exact value in a floating label (click again, Esc, or click elsewhere to
   close).
@@ -709,7 +709,7 @@ Opening a vehicle card no longer fills the screen with the photos:
   below it.
 - **Right column:** the **Route Type** switch (buses / double deckers only) at
   the top, then **Tyre Tread Depth** - one row per tyre with its range bar,
-  the five reading chips and the average.
+  a chip for every reading and the average.
 - Screens narrower than about 720 px stack the columns (photos side by side
   when they fit); on phones each tyre becomes "name + average" on one line
   with its range bar full width underneath.
@@ -762,9 +762,15 @@ The downloaded Excel workbook is unchanged (still odometer + tread charts).
 - **Pending count:** vehicles missing a plate and/or odometer can't sync. The page
   shows how many are "yet to be updated" (split by vehicle type and by what's
   missing) with a **Fill in on Dashboard** button that opens `/staff?incomplete=1`.
-- **History is kept.** Deleting / clearing Dashboard rows does not remove their
-  snapshots; only **Clear Fleet History** does (and still-present Dashboard
-  vehicles sync back in on the next page load).
+- **Fleet Overview mirrors the Dashboard.** It only shows vehicles that exist on the
+  Dashboard right now: deleting a vehicle there (Delete Selected, Clear All Data, a
+  technician deleting their own inspection, or the Android app deleting in the
+  database) removes its snapshot here the next time the page loads, and a vehicle that
+  is no longer complete (plate or odometer cleared) drops out too. Old snapshots from
+  the spreadsheet-upload era that match no Dashboard vehicle are removed the first time
+  the page loads, so **download a copy first** (Download All Data) if you still need them.
+  The **Fleet-only** removals below ("Delete Selected" / "Clear Fleet History") still just
+  hide vehicles from this page while they stay on the Dashboard.
 
 ## Dashboard filters
 
@@ -795,3 +801,63 @@ The downloaded Excel workbook is unchanged (still odometer + tread charts).
   "N Dashboard vehicles you removed from this page are being skipped -
   **Restore removed vehicles**" (`POST /staff/fleet_overview/restore`), which clears the
   exclusions and re-syncs.
+
+
+## Gauges now send ANY number of readings (last value = average)
+
+The gauge's message is `r1;r2;...;rN;avg`. It used to be exactly five readings and an average; now N can
+be anything (the limits are `ESP_MIN_VALUES = 2` and `ESP_MAX_VALUES = 100` in `app.py`), and **the last
+value is always the average**. What changed in this app:
+
+- **Receiving** (`parse_esp_message`): accepts 2 to 100 values; fewer or more gets a clear error. The reply
+  now also says how many readings were used (`"readings": N`).
+- **Saving** (`_clean_tyre_readings`): keeps any list of 2-100 numbers whose LAST value matches the average
+  shown in the tyre box (typing over an ESP value still turns it into a manual entry).
+- **Technician page**: the box shows the average (last value) and the note under it says
+  "ESP32 average of N readings" with the real N.
+- **Staff dashboard**: a tyre gets a **range bar** whenever it has 2+ stored values (before, anything that
+  was not exactly six values was shown as "Manual entry" and no bar was drawn). The bar, the checkpoints and
+  one chip per reading (R1...RN) adapt to N; the average is the last value. Old 5+average rows look the same.
+- **`esp_test_sender.py`** sends any number of values (the last one is the average), or `-a` to have the
+  average computed for you. It now defaults to this PC (`http://127.0.0.1:5000`).
+
+## Desktop app (exe): test it and build the new exe
+
+**1. Test from source (no exe needed)** - on the Windows PC, in this folder:
+
+```
+python -m venv venv                  (first time only)
+venv\Scripts\activate
+pip install -r requirements-desktop.txt
+python main.py                       opens the app in its own window (needs .env.local next to main.py)
+```
+
+Log in as a technician, choose a device (Device 1/2/3), open **Add Vehicle**, tap a tyre box ("Listening...").
+In a SECOND command window (same folder, venv active):
+
+```
+python esp_test_sender.py ESP_001 1.1 1.2 1.3 1.2 1.1 1.18          6 values: 5 readings + average
+python esp_test_sender.py ESP_001 1.0 1.2 1.1                       2 readings + average
+python esp_test_sender.py ESP_001 1 1.1 1.2 1.3 1.2 1.1 1 1.13      7 readings + average
+python esp_test_sender.py ESP_001 -a 1 2 3 2                        4 readings, average computed
+```
+
+(Use the device you picked on the home screen, `ESP_001` = Device 1.) The box should fill with the
+average and say "ESP32 average of N readings". **Complete** the inspection, log out, log in as **staff**:
+the vehicle's expanded card must show a range bar with one chip per reading.
+A single number (or more than 100) is rejected with a message in the sender window.
+
+**2. Build the exe + installer** (Windows, Python 3.12 64-bit, internet for the first run; Inno Setup 6
+installed to also get the installer):
+
+```
+build.bat
+```
+
+It creates the venv, installs the requirements, runs PyInstaller (`smrt.spec`) and then Inno Setup.
+Results: `dist\SMRTFleetInspection\SMRTFleetInspection.exe` (test this first) and
+`installer_output\SMRT_Fleet_Inspection_Setup.exe` (the file to share). Nothing needs changing in `smrt.spec`:
+this update added no new packages. Delete the old `dist`, `build` and `installer_output` folders first if you
+want to be certain nothing stale is reused (`build.bat` also passes `--clean`). `installer.iss` has
+`MyAppVersion` (now 1.1.0); the `AppId` must stay the same so the new installer upgrades an existing install.
+If the exe misbehaves, its log is `%APPDATA%\SMRTFleetInspection\app.log`.

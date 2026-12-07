@@ -38,6 +38,8 @@ val GoldLight = Color(0xFFE9D9B8)
 val Hairline = Color(0xFFE7E1D6)
 val GreyText = Color(0xFF5B5348)
 val Success = Color(0xFF2E7D4F)
+val Orange = Color(0xFFE67E22)          // "Manually Added"
+val DarkBrown = Color(0xFF3A2316)       // login page background
 
 private val scheme = lightColorScheme(
     primary = Red,

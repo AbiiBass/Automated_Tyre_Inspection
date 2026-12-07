@@ -44,7 +44,7 @@ class WizardState(val editingId: String?) {
     /** What is typed in each tyre box. */
     val tyreValues = mutableStateMapOf<String, String>()
 
-    /** ESP32 tyres only: code -> [r1..r5, avg]. Manual tyres have no entry. */
+    /** ESP32 tyres only: code -> [r1..rN, avg] (N varies, the last value is the average). Manual tyres have no entry. */
     val tyreReadings = mutableStateMapOf<String, List<Double>>()
 
     /** Per-tyre status chip: "listening" | "nodevice" | "received". Absent = none. */
@@ -54,6 +54,7 @@ class WizardState(val editingId: String?) {
     var listeningTyre by mutableStateOf<String?>(null)
     var focusRequest by mutableStateOf<String?>(null)
     var saving by mutableStateOf(false)
+    var confirmManual by mutableStateOf(false)   // "Some tyres are manually added..." pop-up
     var loading by mutableStateOf(editingId != null)
 }
 
@@ -424,34 +425,59 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onEspResult(e: EspEvent) {
         val w = wizard ?: return
-        if (w.listeningTyre != e.tyre || e.values.size != 6) return
-        val avg = String.format(Locale.US, "%.2f", e.values[5])
+        if (w.listeningTyre != e.tyre || e.values.isEmpty()) return
+        val avg = String.format(Locale.US, "%.2f", e.values.last())
         val replaced = w.tyreReadings[e.tyre] != null
-        w.tyreReadings[e.tyre] = e.values        // all six are kept and saved
-        w.tyreValues[e.tyre] = avg               // only the average is shown
+        w.tyreReadings[e.tyre] = e.values        // every value is kept and saved
+        w.tyreValues[e.tyre] = avg               // only the last value (the average) is shown
         setStatus(w, e.tyre, "received")
         showToast("${if (replaced) "Reading updated" else "Reading received"} \u2714  $avg mm")
     }
 
     // ------------------------------------------------------------ submit/save
 
-    fun submit() {
-        val w = wizard ?: return
-        val u = user ?: return
-        stopEspListening()
+    /** Checks everything is filled in (shows the message and returns false when not). */
+    private fun isComplete(w: WizardState): Boolean {
         val type = w.type
-        if (type == null) { showToast("Choose a vehicle type.", true); return }
-        if (w.plate == null) { showToast("Take the license plate photo.", true); return }
-        if (w.odometer == null) { showToast("Take the odometer photo.", true); return }
+        if (type == null) { showToast("Choose a vehicle type.", true); return false }
+        if (w.plate == null) { showToast("Take the license plate photo.", true); return false }
+        if (w.odometer == null) { showToast("Take the odometer photo.", true); return false }
         for (t in type.allTyres) {
             val v = w.tyreValues[t.code]
             if (v.isNullOrBlank() || v.toDoubleOrNull() == null) {
                 showToast("Enter the depth for ${t.label}.", true)
                 w.activeTyre = t.code
                 w.focusRequest = t.code
-                return
+                return false
             }
         }
+        return true
+    }
+
+    /** Complete button: validate, ask first if any tyre was typed by hand, then save. */
+    fun onComplete() {
+        val w = wizard ?: return
+        stopEspListening()
+        if (!isComplete(w)) return
+        val anyManual = w.type?.allTyres?.any { w.tyreReadings[it.code] == null } == true
+        if (anyManual) w.confirmManual = true else submit()
+    }
+
+    fun confirmManualSubmit() {
+        wizard?.confirmManual = false
+        submit()
+    }
+
+    fun cancelManualSubmit() {
+        wizard?.confirmManual = false
+    }
+
+    private fun submit() {
+        val w = wizard ?: return
+        val u = user ?: return
+        stopEspListening()
+        if (!isComplete(w)) return
+        val type = w.type ?: return
         val tyres = LinkedHashMap<String, Double>()
         w.tyreValues.forEach { (code, v) ->
             v.toDoubleOrNull()?.let { tyres[code] = Math.round(it * 100.0) / 100.0 }

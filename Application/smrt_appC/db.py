@@ -263,27 +263,36 @@ def add_fleet_history(rows):
     return len(inserted), len(rows) - len(inserted)
 
 
-def sync_fleet_history(to_insert, to_update):
-    """Applies a dashboard -> fleet sync.
+def sync_fleet_history(to_insert, to_update, keep_vehicle_ids=None):
+    """Applies a dashboard -> fleet sync as ONE transaction.
 
-    to_insert: snapshot dicts for dashboard vehicles not yet in the history.
-               If an old (pre-sync) snapshot already exists for the same
-               (type, plate, date) and isn't linked to a vehicle yet, it is
-               adopted (linked) instead of duplicated.
-    to_update: snapshot dicts (with vehicle_id) whose dashboard values have
-               changed since they were last synced.
-    Returns (inserted_or_adopted, updated, conflicts).
+    1. keep_vehicle_ids: the ids of every dashboard vehicle that belongs in Fleet
+       Overview. Every snapshot whose vehicle is NOT in this list is deleted first
+       (the vehicle was deleted from the dashboard, is no longer complete, or - for
+       old spreadsheet-upload rows - never existed there). None = don't delete.
+       An empty list means "the dashboard has nothing", which empties the history.
+       Doing this FIRST frees the (type, plate, date) slot, so a twin record that
+       shares the slot of a deleted one gets its snapshot in the same pass.
+    2. to_insert: snapshot dicts for dashboard vehicles that have no snapshot yet.
+    3. to_update: snapshot dicts (with vehicle_id) whose dashboard values changed.
+
+    Returns (inserted, updated, conflicts, removed).
     """
-    inserted = updated = conflicts = 0
+    inserted = updated = conflicts = removed = 0
     with _conn() as conn:
+        if keep_vehicle_ids is not None:
+            cur = conn.execute(
+                "DELETE FROM fleet_history WHERE vehicle_id <> ALL(%s::text[])",
+                (list(keep_vehicle_ids),),
+            )
+            removed = cur.rowcount
         if to_insert:
             columns = [[r.get(f) or "" for r in to_insert] for f in FLEET_HISTORY_FIELDS]
             rows = conn.execute(
                 f"INSERT INTO fleet_history ({_FH_COLS}) "
                 f"SELECT * FROM unnest({', '.join(['%s::text[]'] * len(FLEET_HISTORY_FIELDS))}) "
                 "ON CONFLICT (vehicle_type, (upper(btrim(plate_text))), snapshot_date) "
-                "DO UPDATE SET vehicle_id = EXCLUDED.vehicle_id "
-                "WHERE fleet_history.vehicle_id = '' "
+                "DO NOTHING "
                 "RETURNING 1",
                 columns,
             ).fetchall()
@@ -305,7 +314,7 @@ def sync_fleet_history(to_insert, to_update):
                     updated += cur.rowcount
             except psycopg.errors.UniqueViolation:
                 conflicts += 1
-    return inserted, updated, conflicts
+    return inserted, updated, conflicts, removed
 
 
 def list_fleet_excluded():

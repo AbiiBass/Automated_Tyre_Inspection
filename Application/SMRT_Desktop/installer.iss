@@ -1,7 +1,7 @@
 ; Inno Setup script - builds the one-file installer.
 ; AppId must NEVER change between versions (lets new installers upgrade old ones).
 #define MyAppName "SMRT Fleet Inspection"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.1"
 #define MyAppExe "SMRTFleetInspection.exe"
 
 [Setup]

@@ -18,8 +18,9 @@ client.loop_start()
 print(f"Pretending to be Device {DEVICE_NUMBER}. Publishing to {topic}")
 while input("Press Enter to send a reading (q + Enter to quit): ").lower() != "q":
     base = random.uniform(1.5, 9.0)
-    readings = [round(random.gauss(base, 0.06), 2) for _ in range(5)]
-    average = round(sum(readings) / 5, 2)
+    count = random.randint(4, 6)                 # the gauge may send 4, 5, 6 ... readings
+    readings = [round(random.gauss(base, 0.06), 2) for _ in range(count)]
+    average = round(sum(readings) / count, 2)    # the LAST value is always the average
     message = ";".join(f"{r:.2f}" for r in readings + [average])
     client.publish(topic, message).wait_for_publish()
     print("sent", message)
